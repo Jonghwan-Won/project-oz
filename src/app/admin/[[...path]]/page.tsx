@@ -146,7 +146,7 @@ export default async function Admin({
   }
   if (section) notFound();
   const { postsSummary, projectsSummary, unusedAssets, pendingInquiries } =
-    await getDashboardSummary();
+    await getDashboardSummary(readOnly);
   return (
     <section>
       {readOnly && (
@@ -159,10 +159,14 @@ export default async function Admin({
         <div className={s.panel}>
           <span>프로젝트</span>
           <strong>{projectsSummary.total}개</strong>
-          <small>
-            노출 {projectsSummary.visible}개 · 미노출{' '}
-            {projectsSummary.total - projectsSummary.visible}개
-          </small>
+          {readOnly ? (
+            <small>공개 항목 기준</small>
+          ) : (
+            <small>
+              노출 {projectsSummary.visible}개 · 미노출{' '}
+              {projectsSummary.total - projectsSummary.visible}개
+            </small>
+          )}
           <CommonButtonLink href="/admin/projects">
             프로젝트 관리
           </CommonButtonLink>
@@ -170,10 +174,14 @@ export default async function Admin({
         <div className={s.panel}>
           <span>게시글</span>
           <strong>{postsSummary.total}개</strong>
-          <small>
-            노출 {postsSummary.visible}개 · 미노출{' '}
-            {postsSummary.total - postsSummary.visible}개
-          </small>
+          {readOnly ? (
+            <small>공개 항목 기준</small>
+          ) : (
+            <small>
+              노출 {postsSummary.visible}개 · 미노출{' '}
+              {postsSummary.total - postsSummary.visible}개
+            </small>
+          )}
           <CommonButtonLink href="/admin/board">게시판 관리</CommonButtonLink>
         </div>
         {
@@ -192,17 +200,19 @@ export default async function Admin({
             )}
           </div>
         }
-        <div className={s.panel}>
-          <span>미사용 첨부파일</span>
-          <strong>{unusedAssets.count}개</strong>
-          <small>
-            총 {formatAssetSize(unusedAssets.size)} · 저장된 콘텐츠에 연결되지
-            않은 파일
-          </small>
-          <CommonButtonLink href="/admin/assets?filter=unused">
-            미사용 파일 확인
-          </CommonButtonLink>
-        </div>
+        {unusedAssets && (
+          <div className={s.panel}>
+            <span>미사용 첨부파일</span>
+            <strong>{unusedAssets.count}개</strong>
+            <small>
+              총 {formatAssetSize(unusedAssets.size)} · 저장된 콘텐츠에 연결되지
+              않은 파일
+            </small>
+            <CommonButtonLink href="/admin/assets?filter=unused">
+              미사용 파일 확인
+            </CommonButtonLink>
+          </div>
+        )}
       </div>
       <div className={s.panel}>
         <h3>관리 권한 안내</h3>

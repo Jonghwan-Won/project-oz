@@ -222,7 +222,12 @@ test('public management reads enforce visibility in lists, details, totals and f
         queries[0].sql,
         /UNION ALL SELECT 'post',NULL::text,'게시글'/,
       );
-      assert.doesNotMatch(queries[0].sql, /p\."isVisible"=true|storageKey/);
+      // 2026-12-17 결정: 공개 목록은 공개 콘텐츠가 쓰는 파일과 공개 쪽 연결만 보여 준다.
+      assert.match(
+        queries[0].sql,
+        /pp\."isVisible"=true AND pp\."deletedAt" IS NULL/,
+      );
+      assert.doesNotMatch(queries[0].sql, /storageKey/);
       assert.match(queries[0].sql, /'비공개 파일명' AS name/);
       assert.doesNotMatch(queries[0].sql, /originalName/);
       const publicQuery = queries[0];
