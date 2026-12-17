@@ -152,52 +152,51 @@ test('public management reads enforce visibility in lists, details, totals and f
   const require = createRequire(import.meta.url);
   for (const file of ['admin-projects', 'posts', 'admin-assets']) {
     const queries = [];
+    const modules = {
+      '@/server/admin-access': {
+        requireAdmin: async () => {
+          assert.fail('Public projection requested private access');
+        },
+      },
+      '@/server/auth': {},
+      '@/server/db': {
+        pool: {
+          query: async (sql, params) => {
+            queries.push({ sql, params });
+            return {
+              rows: [
+                {
+                  total: 0,
+                  visible: 0,
+                  count: '0',
+                  size: 0,
+                  unused: 0,
+                  unusedSize: 0,
+                },
+              ],
+            };
+          },
+        },
+      },
+      '@/server/portfolio-assets': loadPortfolioAssets(),
+      '@/lib/project-form': { blankCopy: () => ({}), uuid: () => true },
+      '@/lib/admin-assets': {
+        emptyAssetSearch: { keyword: '', filter: 'all', sort: 'new' },
+      },
+      react: { cache: (fn) => fn },
+    };
+    // Read queries live in post-read-core (B-2.2); load it with the same fakes.
+    modules['@/server/services/post-read-core'] = load(
+      '../src/server/services/post-read-core.ts',
+      modules,
+    );
     const api = load(
       `../src/server/services/${file}.ts`,
-      new Proxy(
-        {
-          '@/server/admin-access': {
-            requireAdmin: async () => {
-              assert.fail('Public projection requested private access');
-            },
-          },
-          '@/server/auth': {},
-          '@/server/db': {
-            pool: {
-              query: async (sql, params) => {
-                queries.push({ sql, params });
-                return {
-                  rows: [
-                    {
-                      total: 0,
-                      visible: 0,
-                      count: '0',
-                      size: 0,
-                      unused: 0,
-                      unusedSize: 0,
-                    },
-                  ],
-                };
-              },
-            },
-          },
-          '@/server/portfolio-assets': loadPortfolioAssets(),
-          '@/lib/project-form': { blankCopy: () => ({}), uuid: () => true },
-          '@/lib/admin-assets': {
-            emptyAssetSearch: { keyword: '', filter: 'all', sort: 'new' },
-          },
-          react: { cache: (fn) => fn },
-        },
-        {
-          has: () => true,
-          get: (target, id) =>
-            id in target
-              ? target[id]
-              : id.startsWith('node:')
-                ? require(id)
-                : {},
-        },
-      ),
+      new Proxy(modules, {
+        has: () => true,
+        get: (target, id) =>
+          id in target ? target[id] : id.startsWith('node:') ? require(id) : {},
+      }),
     );
     if (file === 'admin-projects') {
       await api.getAdminProjects(undefined, true);
