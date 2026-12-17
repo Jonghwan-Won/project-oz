@@ -412,3 +412,51 @@ test('routes: invalid query is 400, success is no-store JSON, write methods are 
   });
   assert.equal((await catchAll.GET()).status, 404);
 });
+
+// Regression (2026-12-17): Next.js base-server adds x-forwarded-{host,port,proto,for} to EVERY request
+// with `??=`, so a plain local call arrived with them and was rejected as "proxied".
+const nextAdded = {
+  'x-forwarded-host': '127.0.0.1:3000',
+  'x-forwarded-port': '3000',
+  'x-forwarded-proto': 'http',
+  'x-forwarded-for': '::ffff:127.0.0.1',
+};
+test('auth: headers Next.js adds to a direct loopback request are accepted', async () => {
+  const { auth } = authenticator();
+  for (const peer of ['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+    assert.equal(
+      (await auth(req({ ...nextAdded, 'x-forwarded-for': peer }), 'posts:read'))
+        .ok,
+      true,
+      peer,
+    );
+  // a Next-added port that differs from the Host port (container 3000 behind tunnel 13000) is fine
+  assert.equal(
+    (
+      await auth(
+        req({ ...nextAdded, 'x-forwarded-port': '13000' }),
+        'posts:read',
+      )
+    ).ok,
+    true,
+  );
+});
+test('auth: forwarded values that Next would not have produced are still rejected (404)', async () => {
+  const { auth } = authenticator();
+  for (const patch of [
+    { 'x-forwarded-for': '203.0.113.9' },
+    { 'x-forwarded-for': '203.0.113.9, 127.0.0.1' },
+    { 'x-forwarded-for': '127.0.0.1, 127.0.0.1' },
+    { 'x-forwarded-host': 'ozworld.example' },
+    { 'x-forwarded-proto': 'https' },
+    { 'x-forwarded-port': '443x' },
+    { 'x-forwarded-server': 'proxy' },
+    { 'cf-connecting-ip': '203.0.113.9' },
+    { forwarded: 'for=127.0.0.1' },
+    { 'x-real-ip': '127.0.0.1' },
+  ]) {
+    const r = await auth(req({ ...nextAdded, ...patch }), 'posts:read');
+    assert.equal(r.ok, false, JSON.stringify(patch));
+    assert.equal(r.response.status, 404, JSON.stringify(patch));
+  }
+});

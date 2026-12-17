@@ -10,7 +10,7 @@ import { createRateLimiter } from './rate-limit';
  * 외부 공개 경로 차단은 여러 겹으로 한다 (Cloudflare 헤더 검사에만 의존하지 않는다).
  *  1. 기능 스위치가 꺼져 있거나 설정이 잘못되면 404 (경로 존재를 드러내지 않음)
  *  2. Host가 허용 목록(루프백, SSH 터널 주소)에 없으면 404. Cloudflare 터널과 리버스 프록시는 공개 도메인 Host로 들어온다
- *  3. 프록시나 CDN을 거친 흔적(forwarded, x-forwarded-*, x-real-ip, cf-*, cdn-loop 등)이 있으면 404
+ *  3. 프록시나 CDN을 거친 흔적이 있으면 404 (forwarded, x-real-ip, cf-*, cdn-loop 등, 그리고 Next가 붙이는 값과 다른 x-forwarded-*)
  *  4. Bearer 토큰: 환경 접두어(ozag_dev_ / ozag_prod_) 일치와 SHA-256 상수 시간 비교
  *  5. 작업별 권한 범위 (기본 거부)
  *  6. 인증 실패 제한과 정상 호출 제한
@@ -26,11 +26,9 @@ export type AgentPrincipal = {
 export type AgentAuthResult =
   { ok: true; principal: AgentPrincipal } | { ok: false; response: Response };
 
+// 프록시나 CDN을 거쳤다는 신호. 하나라도 있으면 거부한다.
 const PROXY_HEADERS = [
   'forwarded',
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-forwarded-proto',
   'x-real-ip',
   'true-client-ip',
   'cdn-loop',
@@ -40,6 +38,42 @@ const PROXY_HEADERS = [
   'cf-visitor',
   'cf-worker',
 ];
+const LOOPBACK_PEERS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+/**
+ * Next.js 서버(base-server)는 모든 요청에 x-forwarded-host, -port, -proto, -for를 `??=`로 채운다.
+ * 값이 이미 있으면 덮어쓰지 않으므로, 클라이언트나 프록시가 보낸 값은 그대로 남는다.
+ * 그래서 Next가 루프백 직접 연결에 붙이는 값과 정확히 같을 때만 허용한다.
+ *  - host: Host 헤더와 같음
+ *  - proto: http
+ *  - port: 숫자 (컨테이너 포트와 터널 포트가 다를 수 있음)
+ *  - for: 루프백 주소 하나 (쉼표로 이어진 다중 hop은 거부)
+ * 그 밖의 x-forwarded-* 헤더는 모두 거부한다.
+ */
+export function isDirectLoopbackRequest(headers: Headers) {
+  if (PROXY_HEADERS.some((h) => headers.has(h))) return false;
+  for (const [name] of headers)
+    if (
+      name.startsWith('x-forwarded-') &&
+      ![
+        'x-forwarded-host',
+        'x-forwarded-port',
+        'x-forwarded-proto',
+        'x-forwarded-for',
+      ].includes(name)
+    )
+      return false;
+  const host = headers.get('host');
+  const fwdHost = headers.get('x-forwarded-host');
+  const fwdPort = headers.get('x-forwarded-port');
+  const fwdProto = headers.get('x-forwarded-proto');
+  const fwdFor = headers.get('x-forwarded-for');
+  if (fwdHost !== null && fwdHost !== host) return false;
+  if (fwdPort !== null && !/^\d{1,5}$/.test(fwdPort)) return false;
+  if (fwdProto !== null && fwdProto !== 'http') return false;
+  if (fwdFor !== null && !LOOPBACK_PEERS.has(fwdFor)) return false;
+  return true;
+}
 const TOKEN = /^ozag_(dev|prod)_[A-Za-z0-9_-]{32,128}$/;
 
 export function agentJson(body: unknown, status = 200, extra?: HeadersInit) {
@@ -101,7 +135,7 @@ export function createAgentAuthenticator({
     if (!cfg.enabled) return deny(404, `off:${cfg.reason}`, scope);
     const host = (request.headers.get('host') ?? '').toLowerCase();
     if (!cfg.allowedHosts.has(host)) return deny(404, 'host', scope);
-    if (PROXY_HEADERS.some((h) => request.headers.has(h)))
+    if (!isDirectLoopbackRequest(request.headers))
       return deny(404, 'proxied', scope);
     if (failures.exceeded('auth')) return deny(429, 'too_many_failures', scope);
     const header = request.headers.get('authorization') ?? '';
