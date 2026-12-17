@@ -1,0 +1,115 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+
+// Static checks only: the migration is NOT applied in this step (no DB access).
+const schema = readFileSync('prisma/schema.prisma', 'utf8');
+const dir = readdirSync('prisma/migrations').filter((d) =>
+  d.endsWith('_agent_operation'),
+);
+const sql = readFileSync(`prisma/migrations/${dir[0]}/migration.sql`, 'utf8');
+const model = schema.slice(schema.indexOf('model AgentOperation {'));
+const columns = [
+  ...model.slice(0, model.indexOf('\n}')).matchAll(/^\s{2}(\w+)\s+\S/gm),
+].map((m) => m[1]);
+
+test('exactly one AgentOperation migration, newest in the folder', () => {
+  assert.equal(dir.length, 1);
+  assert.equal(
+    readdirSync('prisma/migrations')
+      .filter((d) => /^\d{14}_/.test(d))
+      .sort()
+      .at(-1),
+    dir[0],
+  );
+});
+test('every model column is created and commented in the migration', () => {
+  assert.equal(columns.length, 27);
+  for (const c of columns) {
+    assert.match(sql, new RegExp(`^\\s+"${c}" `, 'm'), `create ${c}`);
+    assert.match(
+      sql,
+      new RegExp(`COMMENT ON COLUMN public\\."AgentOperation"\\."${c}" IS`),
+      `comment ${c}`,
+    );
+  }
+});
+test('request de-duplication and lookup indexes exist; target id is not unique', () => {
+  assert.match(
+    sql,
+    /CREATE UNIQUE INDEX "AgentOperation_source_requestId_key" ON "AgentOperation"\("source", "requestId"\)/,
+  );
+  assert.match(sql, /CREATE INDEX "AgentOperation_status_expiresAt_idx"/);
+  assert.match(
+    sql,
+    /CREATE INDEX "AgentOperation_resourceType_resourceId_idx"/,
+  );
+  assert.doesNotMatch(
+    sql,
+    /UNIQUE INDEX "AgentOperation_resourceType_resourceId_key"/,
+  );
+});
+test('safety invariants are enforced by the database', () => {
+  // No execution of an approval-required operation without approval.
+  assert.match(
+    sql,
+    /"AgentOperation_no_unapproved_run_check" CHECK \(\s*NOT "requiresApproval" OR "status" NOT IN \('RUNNING', 'SUCCEEDED', 'FAILED'\) OR "approvedAt" IS NOT NULL\)/,
+  );
+  // Only one running operation per target (concurrency).
+  assert.match(
+    sql,
+    /CREATE UNIQUE INDEX "AgentOperation_one_running_per_resource_key"\s+ON "AgentOperation"\("resourceType", "resourceId"\)\s+WHERE "status" = 'RUNNING' AND "resourceId" IS NOT NULL;/,
+  );
+  for (const name of [
+    'contentHash',
+    'approverHash',
+    'payload_size',
+    'pending',
+    'approved',
+    'running',
+    'finished',
+    'closed',
+    'requestId',
+    'source',
+    'expiresAt',
+    'attempts',
+  ])
+    assert.match(sql, new RegExp(`"AgentOperation_${name}_check" CHECK`), name);
+  assert.match(sql, /octet_length\("payload"::text\) <= 262144/);
+});
+test('statuses separate approval from execution outcome', () => {
+  const statuses = schema
+    .match(/enum AgentOperationStatus \{([^}]*)\}/)[1]
+    .trim()
+    .split(/\s+/);
+  assert.deepEqual(statuses, [
+    'PENDING_APPROVAL',
+    'APPROVED',
+    'CANCELLED',
+    'EXPIRED',
+    'RUNNING',
+    'SUCCEEDED',
+    'FAILED',
+    'STALE',
+  ]);
+  assert.match(
+    sql,
+    /CREATE TYPE "AgentOperationStatus" AS ENUM \('PENDING_APPROVAL', 'APPROVED', 'CANCELLED', 'EXPIRED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'STALE'\)/,
+  );
+  for (const t of ['POST', 'PROJECT', 'COMMON_CODE', 'ASSET', 'SITE_PDF'])
+    assert.match(sql, new RegExp(`'${t}'`));
+});
+test('no secret-like or personal columns', () => {
+  for (const c of columns)
+    assert.doesNotMatch(
+      c,
+      /token|secret|password|chatId|telegramId|userId|email|message|conversation/i,
+      c,
+    );
+});
+test('migration is not a destructive or reset script', () => {
+  assert.doesNotMatch(
+    sql,
+    /DROP |TRUNCATE|DELETE FROM|ALTER TABLE "(Post|Project|Asset|CommonCode)"/i,
+  );
+});
