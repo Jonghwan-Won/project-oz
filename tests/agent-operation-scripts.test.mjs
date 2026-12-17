@@ -94,3 +94,75 @@ test('admin password: hidden prompt, stdin only, never in env files, argv or out
   assert.match(js, /split\(password\)\s*\.join\('\[redacted\]'\)/);
   assert.match(js, /S2 MIGRATION_DATABASE_URL absent from env file/);
 });
+
+test('D-2 apply: pinned SQL hash matches the reviewed file', async () => {
+  const { createHash } = await import('node:crypto');
+  const src = read('apply.mjs');
+  const pinned = src.match(/EXPECTED_SQL_SHA256 =\s*'([0-9a-f]{64})'/)[1];
+  const actual = createHash('sha256')
+    .update(
+      readFileSync(
+        'prisma/migrations/20261217000000_agent_operation/migration.sql',
+      ),
+    )
+    .digest('hex');
+  assert.equal(pinned, actual);
+});
+
+test('D-2 apply: deploy only, exactly once, no retry or automatic recovery', () => {
+  const js = read('apply.mjs');
+  const code = js
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/out\((['`])[\s\S]*?\1\);/g, '');
+  const spawns = [...code.matchAll(/spawnSync\(\s*'npx',\s*\[([^\]]*)\]/g)].map(
+    (m) => m[1].replace(/\s/g, ''),
+  );
+  assert.deepEqual(spawns, ["'prisma','migrate','deploy'"]);
+  assert.doesNotMatch(code, /\b(for|while)\s*\(.*(deploy|attempt|retry)/i);
+  assert.doesNotMatch(
+    code,
+    /migrate',\s*'(dev|reset|resolve)|db',\s*'push|--force-reset|--accept-data-loss/,
+  );
+  assert.match(js, /readFileSync\(0, 'utf8'\)/);
+  assert.match(
+    js,
+    /env: \{ \.\.\.process\.env, MIGRATION_DATABASE_URL: url \}/,
+  );
+  assert.match(js, /if \(sqlHash !== EXPECTED_SQL_SHA256\)\s*stop\(/);
+  assert.match(js, /only_target_pending/);
+  assert.match(js, /BEGIN READ ONLY/);
+  assert.match(js, /split\(password\)\s*\.join\('\[redacted\]'\)/);
+});
+
+test('D-2 wrapper: hidden password, pre-check, typed confirmation, apply, then verify, in that order', () => {
+  const sh = read('apply.sh');
+  const at = (s) => {
+    const i = sh.indexOf(s);
+    assert.ok(i >= 0, s);
+    return i;
+  };
+  const order = [
+    at('read -rs PW'),
+    at('scripts/agent-operation/precheck.mjs'),
+    at('read -r CONFIRM'),
+    at('scripts/agent-operation/apply.mjs'),
+    at('scripts/agent-operation/verify.mjs'),
+  ];
+  assert.deepEqual(
+    [...order].sort((a, b) => a - b),
+    order,
+  );
+  assert.match(sh, /CONFIRM_PHRASE='APPLY agent_operation TO oz_dev'/);
+  assert.match(sh, /\[\[ "\$CONFIRM" != "\$CONFIRM_PHRASE" \]\]/);
+  assert.match(sh, /set \+x/);
+  assert.equal(sh.match(/unset PW/g).length >= 3, true);
+  assert.doesNotMatch(
+    sh,
+    /export PW|echo "?\$PW|MIGRATION_DATABASE_URL=|\.env\.local\s*>|>>\s*\.env|\b(while|until)\b/,
+  );
+  assert.doesNotMatch(
+    sh.replace(/^\s*#.*$/gm, '').replace(/^\s*print .*$/gm, ''),
+    /\b(npx|prisma)\b/,
+    'prisma is only invoked inside apply.mjs',
+  );
+});
