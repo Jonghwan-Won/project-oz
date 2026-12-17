@@ -24,7 +24,7 @@ test('exactly one AgentOperation migration, newest in the folder', () => {
   );
 });
 test('every model column is created and commented in the migration', () => {
-  assert.equal(columns.length, 27);
+  assert.equal(columns.length, 28);
   for (const c of columns) {
     assert.match(sql, new RegExp(`^\\s+"${c}" `, 'm'), `create ${c}`);
     assert.match(
@@ -62,6 +62,8 @@ test('safety invariants are enforced by the database', () => {
   );
   for (const name of [
     'contentHash',
+    'approvalNonceHash',
+    'approval_nonce_required',
     'approverHash',
     'payload_size',
     'pending',

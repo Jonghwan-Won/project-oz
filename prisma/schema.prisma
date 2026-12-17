@@ -329,6 +329,8 @@ model AgentOperation {
   beforeSnapshot   Json?                @db.JsonB
   /// 파일 작업의 부가 정보 (새 파일 해시, 백업 위치 등). 경로 외 개인정보는 넣지 않는다.
   artifact         Json?                @db.JsonB
+  /// 작업별 1회용 승인 nonce의 SHA-256. 원문은 플러그인 메모리에만 있고 모델 경로로 나가지 않는다.
+  approvalNonceHash String?             @db.Char(64)
   /// 승인 경로 (telegram). 승인자 식별값은 원문 대신 해시로만 둔다.
   approvalChannel  String?              @db.VarChar(20)
   approverHash     String?              @db.Char(64)

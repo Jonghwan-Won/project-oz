@@ -28,6 +28,7 @@ CREATE TABLE "AgentOperation" (
     "resultVersion" INTEGER,
     "beforeSnapshot" JSONB,
     "artifact" JSONB,
+    "approvalNonceHash" CHAR(64),
     "approvalChannel" VARCHAR(20),
     "approverHash" CHAR(64),
     "expiresAt" TIMESTAMPTZ(6) NOT NULL,
@@ -61,6 +62,9 @@ ALTER TABLE "AgentOperation"
   ADD CONSTRAINT "AgentOperation_source_check" CHECK ("source" ~ '^[a-z][a-z0-9_-]{0,19}$'),
   ADD CONSTRAINT "AgentOperation_requestId_check" CHECK ("requestId" ~ '^[A-Za-z0-9._:-]{8,100}$'),
   ADD CONSTRAINT "AgentOperation_contentHash_check" CHECK ("contentHash" ~ '^[0-9a-f]{64}$'),
+  ADD CONSTRAINT "AgentOperation_approvalNonceHash_check" CHECK ("approvalNonceHash" IS NULL OR "approvalNonceHash" ~ '^[0-9a-f]{64}$'),
+  -- 승인이 필요한 작업은 승인 nonce 해시가 있어야 한다.
+  ADD CONSTRAINT "AgentOperation_approval_nonce_required_check" CHECK (NOT "requiresApproval" OR "approvalNonceHash" IS NOT NULL),
   ADD CONSTRAINT "AgentOperation_approverHash_check" CHECK ("approverHash" IS NULL OR "approverHash" ~ '^[0-9a-f]{64}$'),
   -- 입력은 256KB까지 (게시글 초안 200KB + 여유).
   ADD CONSTRAINT "AgentOperation_payload_size_check" CHECK (octet_length("payload"::text) <= 262144),
@@ -104,6 +108,7 @@ COMMENT ON COLUMN public."AgentOperation"."baseVersion" IS '요청 시점 대상
 COMMENT ON COLUMN public."AgentOperation"."resultVersion" IS '실행 후 대상 버전';
 COMMENT ON COLUMN public."AgentOperation"."beforeSnapshot" IS '복구용 이전 상태 (보관 기간 후 비움)';
 COMMENT ON COLUMN public."AgentOperation"."artifact" IS '파일 작업 부가 정보';
+COMMENT ON COLUMN public."AgentOperation"."approvalNonceHash" IS '1회용 승인 nonce SHA-256';
 COMMENT ON COLUMN public."AgentOperation"."approvalChannel" IS '승인 경로';
 COMMENT ON COLUMN public."AgentOperation"."approverHash" IS '승인자 식별값 해시';
 COMMENT ON COLUMN public."AgentOperation"."expiresAt" IS '승인 또는 실행 마감';
