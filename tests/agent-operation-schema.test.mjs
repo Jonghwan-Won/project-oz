@@ -115,3 +115,11 @@ test('migration is not a destructive or reset script', () => {
     /DROP |TRUNCATE|DELETE FROM|ALTER TABLE "(Post|Project|Asset|CommonCode)"/i,
   );
 });
+
+test('migration is atomic: one transaction with a lock timeout', () => {
+  const body = sql.replace(/^--.*$/gm, '').trim();
+  assert.ok(body.startsWith("BEGIN;\nSET LOCAL lock_timeout = '5s';"));
+  assert.ok(body.endsWith('COMMIT;'));
+  assert.equal(sql.match(/^BEGIN;/gm).length, 1);
+  assert.equal(sql.match(/^COMMIT;/gm).length, 1);
+});

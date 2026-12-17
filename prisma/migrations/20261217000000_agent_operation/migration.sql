@@ -2,6 +2,9 @@
 -- 생성 방식: prisma migrate diff --from-schema <이전 schema> --to-schema prisma/schema.prisma --script (Prisma 7.10.1, DB 연결 없음)
 -- 그 아래 "수동 추가" 부분은 Prisma schema로 표현할 수 없는 안전 제약, 부분 인덱스, 주석이다.
 -- 적용은 개발 DB 백업과 복원 검증 후 `prisma migrate deploy`로만 한다 (migrate dev, reset 금지).
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
 -- CreateEnum
 CREATE TYPE "AgentOperationStatus" AS ENUM ('PENDING_APPROVAL', 'APPROVED', 'CANCELLED', 'EXPIRED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'STALE');
 
@@ -121,3 +124,5 @@ COMMENT ON COLUMN public."AgentOperation"."leaseUntil" IS '실행 임대 만료 
 COMMENT ON COLUMN public."AgentOperation"."errorCode" IS '실패 분류 코드';
 COMMENT ON COLUMN public."AgentOperation"."createdAt" IS '생성 시각';
 COMMENT ON COLUMN public."AgentOperation"."updatedAt" IS '수정 시각';
+
+COMMIT;
