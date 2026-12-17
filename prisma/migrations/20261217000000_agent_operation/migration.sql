@@ -94,6 +94,28 @@ CREATE UNIQUE INDEX "AgentOperation_one_running_per_resource_key"
   ON "AgentOperation"("resourceType", "resourceId")
   WHERE "status" = 'RUNNING' AND "resourceId" IS NOT NULL;
 
+-- ===== 수동 추가: 권한 =====
+-- 기본 권한(ALTER DEFAULT PRIVILEGES)으로 앱 계정에 DELETE가 자동 부여된다(개발: oz_dev_app=arwd).
+-- 이 테이블에서만 회수해 앱 계정에는 SELECT, INSERT, UPDATE만 남긴다. 이력 삭제는 소유자 계정의 별도 유지보수 작업으로 한다.
+-- 계정 이름은 환경마다 다르므로 이름을 쓰지 않고, 소유자가 아닌 모든 수혜자(PUBLIC 포함)에게서 회수한다.
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT DISTINCT a.grantee
+    FROM pg_class c, aclexplode(c.relacl) a
+    WHERE c.oid = '"AgentOperation"'::regclass
+      AND a.grantee <> c.relowner
+      AND a.privilege_type IN ('DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
+  LOOP
+    EXECUTE format(
+      'REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.%I FROM %s',
+      'AgentOperation',
+      CASE WHEN r.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END
+    );
+  END LOOP;
+END $$;
+
 -- ===== 수동 추가: 주석 =====
 COMMENT ON TABLE public."AgentOperation" IS '또봇 작업 이력과 승인 상태';
 COMMENT ON COLUMN public."AgentOperation"."id" IS '고유 식별자';

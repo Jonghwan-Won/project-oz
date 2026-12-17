@@ -110,9 +110,11 @@ test('no secret-like or personal columns', () => {
     );
 });
 test('migration is not a destructive or reset script', () => {
+  const code = sql.replace(/^\s*--.*$/gm, '');
+  // statement-level: the REVOKE list legitimately names DELETE/TRUNCATE privileges
   assert.doesNotMatch(
-    sql,
-    /DROP |TRUNCATE|DELETE FROM|ALTER TABLE "(Post|Project|Asset|CommonCode)"/i,
+    code,
+    /^\s*(DROP |TRUNCATE |DELETE FROM )|ALTER TABLE "(Post|Project|Asset|CommonCode)"/im,
   );
 });
 
@@ -122,4 +124,39 @@ test('migration is atomic: one transaction with a lock timeout', () => {
   assert.ok(body.endsWith('COMMIT;'));
   assert.equal(sql.match(/^BEGIN;/gm).length, 1);
   assert.equal(sql.match(/^COMMIT;/gm).length, 1);
+});
+
+test('app accounts keep only SELECT, INSERT, UPDATE: DELETE from default privileges is revoked on this table only', () => {
+  const block = sql
+    .slice(
+      sql.indexOf('-- ===== 수동 추가: 권한 ====='),
+      sql.indexOf('-- ===== 수동 추가: 주석 ====='),
+    )
+    .replace(/^\s*--.*$/gm, ''); // comments may name the dev role
+  assert.match(block, /DO \$\$[\s\S]*END \$\$;/);
+  assert.match(block, /aclexplode\(c\.relacl\)/);
+  assert.match(
+    block,
+    /a\.grantee <> c\.relowner/,
+    'owner keeps DELETE for maintenance',
+  );
+  assert.match(
+    block,
+    /REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public\.%I/,
+  );
+  assert.match(block, /'AgentOperation'/);
+  assert.doesNotMatch(
+    block,
+    /\boz_\w+|GRANT /,
+    'no environment-specific role names, no new grants',
+  );
+  assert.doesNotMatch(
+    block.replace(/'AgentOperation'|"AgentOperation"/g, ''),
+    /"(Post|Project|Asset|CommonCode)"/,
+    'other tables untouched',
+  );
+  assert.ok(
+    sql.indexOf('DO $$') > sql.indexOf('CREATE TABLE "AgentOperation"') &&
+      sql.indexOf('DO $$') < sql.lastIndexOf('COMMIT;'),
+  );
 });
