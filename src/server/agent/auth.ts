@@ -25,6 +25,9 @@ export type AgentPrincipal = {
 };
 export type AgentAuthResult =
   { ok: true; principal: AgentPrincipal } | { ok: false; response: Response };
+export type ApproverAuthResult =
+  | { ok: true; principal: { kind: 'approver'; environment: 'dev' | 'prod' } }
+  | { ok: false; response: Response };
 
 // 프록시나 CDN을 거쳤다는 신호. 하나라도 있으면 거부한다.
 const PROXY_HEADERS = [
@@ -75,6 +78,12 @@ export function isDirectLoopbackRequest(headers: Headers) {
   return true;
 }
 const TOKEN = /^ozag_(dev|prod)_[A-Za-z0-9_-]{32,128}$/;
+// 승인 전용 토큰. 접두어가 달라 일반 토큰 자리에 쓰면 형식 검사에서, 반대도 마찬가지로 401이 된다.
+const APPROVAL_TOKEN = /^ozap_(dev|prod)_[A-Za-z0-9_-]{32,128}$/;
+const bearer = (request: Request) => {
+  const header = request.headers.get('authorization') ?? '';
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+};
 
 export function agentJson(body: unknown, status = 200, extra?: HeadersInit) {
   const headers = new Headers(extra);
@@ -130,16 +139,17 @@ export function createAgentAuthenticator({
   return async function authenticate(
     request: Request,
     scope: AgentScope,
+    { writes = false }: { writes?: boolean } = {},
   ): Promise<AgentAuthResult> {
     const cfg = config();
     if (!cfg.enabled) return deny(404, `off:${cfg.reason}`, scope);
+    if (writes && !cfg.writes) return deny(404, 'off:writes', scope);
     const host = (request.headers.get('host') ?? '').toLowerCase();
     if (!cfg.allowedHosts.has(host)) return deny(404, 'host', scope);
     if (!isDirectLoopbackRequest(request.headers))
       return deny(404, 'proxied', scope);
     if (failures.exceeded('auth')) return deny(429, 'too_many_failures', scope);
-    const header = request.headers.get('authorization') ?? '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const token = bearer(request);
     const match = TOKEN.exec(token);
     if (
       !match ||
@@ -164,6 +174,72 @@ export function createAgentAuthenticator({
 
 /** 프로세스 하나에 하나: 호출 제한 상태를 요청 사이에 유지한다. */
 export const authenticateAgent = createAgentAuthenticator();
+
+/**
+ * 승인 API 인증. 승인 전용 토큰(ozap_)만 받는다. 일반 작업 토큰(ozag_)은 401이다.
+ * 경로 차단(스위치, Host, 프록시 흔적)은 일반 API와 같고, 실패 제한은 따로 센다.
+ * 승인 토큰은 또봇 플러그인의 버튼 처리 코드만 갖는다 (모델이 호출하는 도구 경로에는 없다).
+ */
+export function createApproverAuthenticator({
+  config = () => readAgentConfig(),
+  now = Date.now,
+  failureLimit = 10,
+  callLimit = 30,
+  windowMs = 60_000,
+  log = logEvent,
+}: {
+  config?: () => AgentConfig;
+  now?: () => number;
+  failureLimit?: number;
+  callLimit?: number;
+  windowMs?: number;
+  log?: typeof logEvent;
+} = {}) {
+  const failures = createRateLimiter({ limit: failureLimit, windowMs, now });
+  const calls = createRateLimiter({ limit: callLimit, windowMs, now });
+  const deny = (status: number, outcome: string) => {
+    log('warn', 'agent.approval.denied', { outcome, status });
+    return {
+      ok: false as const,
+      response:
+        status === 404
+          ? notFound()
+          : agentJson({ error: outcome }, status, {
+              ...(status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {}),
+              ...(status === 429
+                ? { 'Retry-After': String(windowMs / 1000) }
+                : {}),
+            }),
+    };
+  };
+  return async function authenticateApprover(
+    request: Request,
+  ): Promise<ApproverAuthResult> {
+    const cfg = config();
+    if (!cfg.enabled) return deny(404, `off:${cfg.reason}`);
+    if (!cfg.writes || !cfg.approval) return deny(404, 'off:approval');
+    const host = (request.headers.get('host') ?? '').toLowerCase();
+    if (!cfg.allowedHosts.has(host)) return deny(404, 'host');
+    if (!isDirectLoopbackRequest(request.headers)) return deny(404, 'proxied');
+    if (failures.exceeded('auth')) return deny(429, 'too_many_failures');
+    const token = bearer(request);
+    const match = APPROVAL_TOKEN.exec(token);
+    if (
+      !match ||
+      match[1] !== cfg.environment ||
+      !sameHash(sha256Hex(token), cfg.approval.tokenSha256)
+    ) {
+      failures.take('auth');
+      return deny(401, 'unauthorized');
+    }
+    if (!calls.take('token')) return deny(429, 'rate_limited');
+    return {
+      ok: true,
+      principal: { kind: 'approver', environment: cfg.environment },
+    };
+  };
+}
+export const authenticateApprover = createApproverAuthenticator();
 
 /**
  * 요청 본문 크기 제한. Content-Length를 먼저 보고, 실제로 읽으면서 다시 센다.

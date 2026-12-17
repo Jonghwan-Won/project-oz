@@ -134,6 +134,7 @@ const isStatusError = (e: unknown): e is StatusError =>
 export type ServiceResult = { status: number; body: Record<string, unknown> };
 export type ApprovalConfig = { approverSha256: string } | null;
 
+export const PAYLOAD_MAX_BYTES = 200_000;
 const NONCE = /^[A-Za-z0-9_-]{43}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const APPROVER_ID = /^[0-9]{1,20}$/;
@@ -207,7 +208,10 @@ export function createOperationService({
   store: OperationStore;
   approval: () => ApprovalConfig;
   nonce?: () => string;
-  log?: (event: string, fields: Record<string, unknown>) => void;
+  log?: (
+    event: string,
+    fields: Record<string, string | number | boolean | undefined>,
+  ) => void;
 }) {
   /** 계획을 실행한다. 대상은 이미 잠겨 있다. post-core의 관리자 검증(parsePostForm, 카테고리, 이미지, version)을 그대로 쓴다. */
   async function execute(tx: OperationTx, plan: PostPlan) {
@@ -313,6 +317,9 @@ export function createOperationService({
         if (planned.requiresApproval && !approval())
           throw new OperationError(503, 'approval_unavailable');
         const payload: OperationPayload = { request, plan: planned.plan };
+        // DB 제약(payload 256KB, jsonb 텍스트 기준)보다 여유 있게 막는다.
+        if (Buffer.byteLength(JSON.stringify(payload)) > PAYLOAD_MAX_BYTES)
+          throw new OperationError(413, 'payload_too_large');
         const base = {
           source: request.source,
           requestId: request.requestId,
@@ -393,8 +400,8 @@ export function createOperationService({
           .transaction((tx) => tx.insert(recordable))
           .catch(() => null);
         log('agent.operation.failed', {
-          id: row?.id ?? null,
-          errorCode: recordable.errorCode,
+          id: row?.id,
+          errorCode: recordable.errorCode ?? undefined,
         });
         if (row && isStatusError(error))
           return fail(
@@ -533,8 +540,8 @@ export function createOperationService({
     else
       log('agent.operation.not_executed', {
         id,
-        status: row?.status ?? null,
-        errorCode: row?.errorCode ?? null,
+        status: row?.status,
+        errorCode: row?.errorCode ?? undefined,
       });
     return {
       status: 200,
