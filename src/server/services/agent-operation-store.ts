@@ -1,0 +1,203 @@
+import 'server-only';
+import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { pool } from '@/server/db';
+import { blankCopy } from '@/lib/project-form';
+import type { PostState } from '@/server/agent/post-operations';
+import {
+  hidePostTx,
+  restorePostTx,
+  softDeletePostsTx,
+  writePostTx,
+} from '@/server/services/post-core';
+import {
+  DuplicateRequestError,
+  type OperationRow,
+  type OperationStore,
+  type OperationTx,
+} from '@/server/services/agent-operations';
+
+/**
+ * AgentOperation과 게시글 쓰기를 같은 PostgreSQL 트랜잭션에서 처리하는 저장소.
+ * 게시글 변경은 관리자와 같은 post-core 함수(writePostTx 등)를 그대로 쓴다.
+ * 앱 계정 권한은 AgentOperation에 SELECT, INSERT, UPDATE뿐이다 (DELETE 없음). 여기서도 DELETE 문을 쓰지 않는다.
+ */
+const ROW = `id,source,"requestId","resourceType"::text AS "resourceType","resourceId",action::text AS action,
+  status::text AS status,"requiresApproval",payload,"contentHash",summary,"baseVersion","resultVersion",
+  "approvalNonceHash","errorCode","expiresAt","approvedAt","closedAt","startedAt","finishedAt","createdAt",
+  "expiresAt" > now() AS live`;
+const FINISHED = new Set(['SUCCEEDED', 'FAILED']);
+const CLOSED = new Set(['STALE', 'CANCELLED', 'EXPIRED']);
+const one = (rows: OperationRow[]) => rows[0] ?? null;
+
+export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
+  return {
+    async findByRequest(source, requestId) {
+      return one(
+        (
+          await client.query(
+            `SELECT ${ROW} FROM "AgentOperation" WHERE source=$1 AND "requestId"=$2`,
+            [source, requestId],
+          )
+        ).rows,
+      );
+    },
+    async lock(id) {
+      return one(
+        (
+          await client.query(
+            `SELECT ${ROW} FROM "AgentOperation" WHERE id=$1::uuid FOR UPDATE`,
+            [id],
+          )
+        ).rows,
+      );
+    },
+    async insert(op) {
+      try {
+        const finished = FINISHED.has(op.status);
+        return (
+          await client.query(
+            `INSERT INTO "AgentOperation" (id,source,"requestId","resourceType","resourceId",action,status,
+              "requiresApproval",payload,"contentHash",summary,"baseVersion","resultVersion","beforeSnapshot",
+              "approvalNonceHash","errorCode","expiresAt","startedAt","finishedAt",attempts,"updatedAt")
+            VALUES ($1::uuid,$2,$3,'POST',$4,$5::"AgentAction",$6::"AgentOperationStatus",$7,$8::jsonb,$9,$10,$11,$12,
+              $13::jsonb,$14,$15,now() + interval '15 minutes',
+              CASE WHEN $16::boolean THEN now() END,CASE WHEN $16::boolean THEN now() END,
+              CASE WHEN $16::boolean THEN 1 ELSE 0 END,now())
+            RETURNING ${ROW}`,
+            [
+              randomUUID(),
+              op.source,
+              op.requestId,
+              op.resourceId,
+              op.action,
+              op.status,
+              op.requiresApproval,
+              JSON.stringify(op.payload),
+              op.contentHash,
+              op.summary,
+              op.baseVersion,
+              op.resultVersion,
+              op.beforeSnapshot === null
+                ? null
+                : JSON.stringify(op.beforeSnapshot),
+              op.approvalNonceHash,
+              op.errorCode,
+              finished,
+            ],
+          )
+        ).rows[0];
+      } catch (error) {
+        if (
+          (error as { code?: string }).code === '23505' &&
+          (error as { constraint?: string }).constraint ===
+            'AgentOperation_source_requestId_key'
+        )
+          throw new DuplicateRequestError();
+        throw error;
+      }
+    },
+    async transition(id, from, to, fields = {}) {
+      return one(
+        (
+          await client.query(
+            `UPDATE "AgentOperation" SET status=$3::"AgentOperationStatus",
+              "approvedAt"=CASE WHEN $4::boolean THEN now() ELSE "approvedAt" END,
+              "approverHash"=COALESCE($5,"approverHash"),
+              "approvalChannel"=COALESCE($6,"approvalChannel"),
+              "startedAt"=CASE WHEN $7::boolean THEN now() ELSE "startedAt" END,
+              "finishedAt"=CASE WHEN $7::boolean THEN now() ELSE "finishedAt" END,
+              attempts=attempts + CASE WHEN $7::boolean THEN 1 ELSE 0 END,
+              "closedAt"=CASE WHEN $8::boolean THEN now() ELSE "closedAt" END,
+              "resultVersion"=COALESCE($9,"resultVersion"),
+              "resourceId"=COALESCE($10,"resourceId"),
+              "errorCode"=COALESCE($11,"errorCode"),
+              "updatedAt"=now()
+            WHERE id=$1::uuid AND status=$2::"AgentOperationStatus"
+            RETURNING ${ROW}`,
+            [
+              id,
+              from,
+              to,
+              to === 'APPROVED',
+              fields.approverHash ?? null,
+              fields.approvalChannel ?? null,
+              FINISHED.has(to),
+              CLOSED.has(to),
+              fields.resultVersion ?? null,
+              fields.resourceId ?? null,
+              fields.errorCode ?? null,
+            ],
+          )
+        ).rows,
+      );
+    },
+    async expireDue() {
+      return (
+        (
+          await client.query(
+            `UPDATE "AgentOperation" SET status='EXPIRED',"closedAt"=now(),"updatedAt"=now()
+          WHERE status IN ('PENDING_APPROVAL','APPROVED') AND "expiresAt" <= now()`,
+          )
+        ).rowCount ?? 0
+      );
+    },
+    async list({ resourceId, limit }) {
+      return (
+        await client.query(
+          `SELECT ${ROW} FROM "AgentOperation" WHERE "resourceType"='POST'
+          AND ($1::text IS NULL OR "resourceId"=$1) ORDER BY "createdAt" DESC,id LIMIT $2`,
+          [resourceId, limit],
+        )
+      ).rows;
+    },
+    async lockPosts(ids) {
+      const posts = new Map<string, PostState>();
+      if (!ids.length) return posts;
+      // 먼저 ID 순서로 행을 잠그고(교착 방지), 그다음 번역을 읽는다.
+      await client.query(
+        'SELECT id FROM "Post" WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE',
+        [ids],
+      );
+      const rows = (
+        await client.query(
+          `SELECT p.id,p.version,p.slug,p.category,p."isVisible",p."deletedAt" IS NOT NULL AS deleted,
+          (SELECT jsonb_object_agg(locale,jsonb_build_object('title',title,'summary',summary,'body',body))
+            FROM "PostTranslation" WHERE "postId"=p.id) AS translations
+          FROM "Post" p WHERE p.id=ANY($1::uuid[])`,
+          [ids],
+        )
+      ).rows;
+      for (const p of rows)
+        posts.set(p.id, {
+          ...p,
+          translations: {
+            ko: p.translations?.ko ?? blankCopy(),
+            en: p.translations?.en ?? blankCopy(),
+          },
+        });
+      return posts;
+    },
+    savePost: (form) => writePostTx(client, form),
+    hidePost: (id, version) => hidePostTx(client, id, version),
+    deletePosts: (items) => softDeletePostsTx(client, items),
+    restorePost: (id, version) => restorePostTx(client, id, version),
+  };
+}
+
+export const pgOperationStore: OperationStore = {
+  async transaction(fn) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(pgTx(client));
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  },
+};
