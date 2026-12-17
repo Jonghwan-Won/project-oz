@@ -247,3 +247,102 @@ test('post writes enforce DB category availability and roll back invalid categor
     );
   }
 });
+test('post business logic lives in post-core without any admin/session dependency', () => {
+  const core = readFileSync('src/server/services/post-core.ts', 'utf8');
+  const imports = core.split('\n').filter((line) => line.startsWith('import'));
+  assert.ok(
+    imports.every(
+      (line) => !/admin-access|@\/server\/auth|request-origin/.test(line),
+    ),
+    'no auth imports',
+  );
+  assert.doesNotMatch(core, /requireAdmin\(|getAdminSession\(|hasSameOrigin\(/);
+  assert.match(core, /^import 'server-only';$/m);
+  const wrapper = readFileSync('src/server/services/admin-posts.ts', 'utf8');
+  assert.match(wrapper, /authorize: \(\) => requireAdmin\(\)/);
+  assert.match(wrapper, /savePostCore\(input, admin\)/);
+  assert.match(wrapper, /deletePostsCore\(input, admin\)/);
+});
+test('post-core checks authorization before validation and again before the transaction', async () => {
+  const events = [];
+  const pool = {
+    connect: async () => {
+      events.push('connect');
+      return {
+        query: async (sql) => {
+          events.push(sql.split(' ')[0]);
+          return sql.includes('FROM "CommonCode"')
+            ? { rowCount: 1, rows: [] }
+            : { rowCount: 1, rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const core = loadPostModule('src/server/services/post-core.ts', pool);
+  const post = form.blankPost();
+  post.translations.ko.title = 'Core order';
+  let n = 0;
+  const authorize = async () => events.push(`auth${++n}`);
+  await core.savePostCore(post, { authorize, actor: 'admin' });
+  assert.deepEqual(events.slice(0, 4), ['auth1', 'connect', 'auth2', 'BEGIN']);
+  assert.equal(events.at(-1), 'COMMIT');
+  // A rejected authorization never reaches the database, for save and delete alike.
+  const denied = {
+    authorize: async () => {
+      throw Error('Unauthorized');
+    },
+    actor: 'admin',
+  };
+  const untouched = loadPostModule('src/server/services/post-core.ts', {
+    connect: async () => assert.fail('DB must not be touched'),
+  });
+  await assert.rejects(untouched.savePostCore(post, denied), /Unauthorized/);
+  await assert.rejects(
+    untouched.deletePostsCore(
+      [{ id: '00000000-0000-4000-8000-000000000001', version: 1 }],
+      denied,
+    ),
+    /Unauthorized/,
+  );
+});
+test('post-core: authorization revoked during the request rolls back nothing and writes nothing', async () => {
+  const calls = [];
+  const core = loadPostModule('src/server/services/post-core.ts', {
+    connect: async () => ({
+      query: async (sql) => {
+        calls.push(sql);
+        return { rowCount: 1, rows: [] };
+      },
+      release() {},
+    }),
+  });
+  const post = form.blankPost();
+  post.translations.ko.title = 'Revoked';
+  let n = 0;
+  const authorize = async () => {
+    if (++n === 2) throw Error('Unauthorized');
+  };
+  await assert.rejects(
+    core.savePostCore(post, { authorize, actor: 'admin' }),
+    /Unauthorized/,
+  );
+  assert.ok(!calls.includes('BEGIN'));
+  assert.ok(!calls.some((sql) => /INSERT|UPDATE|DELETE/.test(sql)));
+});
+test('admin wrappers keep the admin session requirement', async () => {
+  const api = loadPostModule(
+    'src/server/services/admin-posts.ts',
+    { connect: async () => assert.fail('DB must not be touched') },
+    { NODE_ENV: 'production', DATABASE_URL: 'configured' },
+  );
+  const post = form.blankPost();
+  post.translations.ko.title = 'No session';
+  await assert.rejects(api.savePost(post), /Unauthorized/);
+  await assert.rejects(
+    api.deletePosts([
+      { id: '00000000-0000-4000-8000-000000000001', version: 1 },
+    ]),
+    /Unauthorized/,
+  );
+});
