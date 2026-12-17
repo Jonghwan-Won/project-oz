@@ -69,8 +69,12 @@ test('dashboard without DB configuration shows zero counts', async () => {
 test('public dashboard counts visible content only and never queries hidden counts or unused files', async () => {
   const { api, calls } = service(true);
   const summary = await api.getDashboardSummary(true);
-  assert.equal(calls.length, 3);
-  assert.ok(calls.every(({ sql }) => !sql.includes('FROM "Asset"')));
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls.every(({ sql }) => !/FROM "(Asset|Inquiry)"/.test(sql)),
+    'no asset or inquiry query in public mode',
+  );
+  assert.equal(summary.pendingInquiries, null);
   for (const { sql } of calls.filter(({ sql }) =>
     /"(Post|Project)"/.test(sql),
   )) {
@@ -83,7 +87,9 @@ test('public dashboard counts visible content only and never queries hidden coun
 });
 test('signed-out dashboard without DB hides the unused-file panel', async () => {
   const { api } = service(false);
-  assert.equal((await api.getDashboardSummary(true)).unusedAssets, null);
+  const summary = await api.getDashboardSummary(true);
+  assert.equal(summary.unusedAssets, null);
+  assert.equal(summary.pendingInquiries, null);
 });
 test('admin dashboard page passes read-only mode and hides hidden counts when signed out', () => {
   const page = readFileSync('src/app/admin/[[...path]]/page.tsx', 'utf8');
@@ -97,4 +103,5 @@ test('admin dashboard page passes read-only mode and hides hidden counts when si
       ),
     );
   assert.match(page, /\{unusedAssets && \(/);
+  assert.match(page, /\{pendingInquiries !== null && \(/);
 });
