@@ -43,7 +43,8 @@ function setup() {
     submit({
       kind: 'post.save',
       category: 'DEV_LOG',
-      translations: { ko: { title: '새 글', markdown: '본문' } },
+      // 호출마다 다른 내용: 같은 내용의 반복 작성은 중복 승인(duplicate_create)으로 올라간다.
+      translations: { ko: { title: `새 글 ${++rid}`, markdown: '본문' } },
       ...over,
     });
   const edit = (post, over = {}) =>
@@ -82,6 +83,8 @@ test('limits live in one place', () => {
       maxTargetsPerGroup: 1,
       groupLookbackMs: 60 * MIN,
       reissueIntervalMs: 30_000,
+      duplicateLookbackMs: 24 * 60 * MIN,
+      duplicateMaxTracked: 20,
     },
   );
   assert.ok(Object.isFrozen(APPROVAL_LIMITS));
@@ -296,12 +299,13 @@ test('group ID: optional; malformed values are refused before anything is stored
 
 test('the counting key is the authenticated caller, not the body source; restarts do not reset it', async () => {
   const { submit, create, restart } = setup();
+  let seq = 0;
   const make = (source) =>
     submit({
       kind: 'post.save',
       source,
       category: 'DEV_LOG',
-      translations: { ko: { title: '글', markdown: '본문' } },
+      translations: { ko: { title: `글 ${++seq}`, markdown: '본문' } },
     });
   assert.equal(outcome(await make('telegram')), 'run');
   assert.equal(outcome(await make('cli')), 'run');
@@ -330,12 +334,13 @@ test('the counting key is the authenticated caller, not the body source; restart
 
 test('escalated work needs posts:write like any approval; nothing is written without it', async () => {
   const { store, submit } = setup();
+  let seq = 0;
   const draft = () =>
     submit(
       {
         kind: 'post.save',
         category: 'DEV_LOG',
-        translations: { ko: { title: '글', markdown: '본문' } },
+        translations: { ko: { title: `글 ${++seq}`, markdown: '본문' } },
       },
       { scopes: DRAFT },
     );

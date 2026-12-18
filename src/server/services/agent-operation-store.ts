@@ -63,6 +63,30 @@ export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
         group: rows.filter((r) => r.in_group).map((r) => r.id),
       };
     },
+    async findDuplicates({ actor, dupKey, lookbackMs, pending, limit }) {
+      // 같은 호출 주체가 같은 내용(dupKey)으로 새 글을 만든 작업. 시각은 DB now() 기준이고 24시간 경계 시각은 제외한다.
+      // 성공한 작업은 만든 글이 삭제되지 않았을 때만 센다. pending이면 유효한 승인 대기 작업도 센다
+      // (승인 후 아직 실행 전인 APPROVED는 실행 직전 검사(pending=false)에서는 자기 자신이므로 세지 않는다).
+      // 예전 형식 기록(meta 없음)은 dupKey가 없어 걸리지 않는다.
+      return (
+        await client.query(
+          `SELECT o.id AS "operationId", o.status::text AS status,
+            CASE WHEN o.status = 'SUCCEEDED' THEN o."resourceId" END AS "postId", o."createdAt"
+          FROM "AgentOperation" o
+          WHERE o."resourceType" = 'POST' AND o.action = 'CREATE'
+            AND o.payload->'meta'->>'actor' = $1::text
+            AND o.payload->'meta'->>'dupKey' = $2::text
+            AND o."createdAt" > now() - make_interval(secs => $3::double precision / 1000)
+            AND (
+              (o.status = 'SUCCEEDED' AND EXISTS (
+                SELECT 1 FROM "Post" p WHERE p.id::text = o."resourceId" AND p."deletedAt" IS NULL))
+              OR ($4::boolean AND o.status IN ('PENDING_APPROVAL', 'APPROVED') AND o."expiresAt" > now())
+            )
+          ORDER BY o."createdAt" DESC, o.id LIMIT $5`,
+          [actor, dupKey, lookbackMs, pending, limit],
+        )
+      ).rows;
+    },
     async findByRequest(source, requestId) {
       return one(
         (
@@ -73,15 +97,16 @@ export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
         ).rows,
       );
     },
-    async reissueNonce(id, nonceHash) {
-      // 조건부 한 문장: 대기 중이고 만료 전일 때만 바꾼다. 만료 시각, 내용 해시, 대상 version은 건드리지 않는다.
+    async reissueNonce(id, currentNonceHash, nonceHash) {
+      // 조건부 한 문장: 대기 중이고 만료 전이며 현재 승인값 해시가 같을 때만 바꾼다. 만료 시각, 내용 해시, 대상 version은 건드리지 않는다.
       return one(
         (
           await client.query(
             `UPDATE "AgentOperation" SET "approvalNonceHash"=$2,"updatedAt"=now()
             WHERE id=$1::uuid AND status='PENDING_APPROVAL' AND "requiresApproval" AND "expiresAt" > now()
+              AND "approvalNonceHash"=$3
             RETURNING ${ROW}`,
-            [id, nonceHash],
+            [id, nonceHash, currentNonceHash],
           )
         ).rows,
       );
@@ -186,12 +211,13 @@ export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
         ).rowCount ?? 0
       );
     },
-    async list({ resourceId, limit }) {
+    async list({ resourceId, statuses, limit }) {
       return (
         await client.query(
           `SELECT ${ROW} FROM "AgentOperation" WHERE "resourceType"='POST'
-          AND ($1::text IS NULL OR "resourceId"=$1) ORDER BY "createdAt" DESC,id LIMIT $2`,
-          [resourceId, limit],
+          AND ($1::text IS NULL OR "resourceId"=$1)
+          AND ($3::text[] IS NULL OR status::text = ANY($3::text[])) ORDER BY "createdAt" DESC,id LIMIT $2`,
+          [resourceId, limit, statuses],
         )
       ).rows;
     },

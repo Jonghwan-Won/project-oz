@@ -228,10 +228,17 @@ export function createSmoke({
         ...over,
       },
     });
-  const reissue = (opId) =>
+  // 재발급은 지금 유효한 nonce를 함께 보내야 한다 (M6.2). nonce를 빼면 400, 틀리면 403이다.
+  const reissue = (opId, nonce) =>
     call('POST', `/api/agent/approvals/${opId}/reissue`, {
       auth: 'approval',
-      body: { approverId: tokens.approverId },
+      body: { approverId: tokens.approverId, ...(nonce ? { nonce } : {}) },
+    });
+  // 취소는 nonce 없이 승인 전용 토큰과 승인자만으로 한다 (M6.2).
+  const cancelById = (opId) =>
+    call('POST', `/api/agent/approvals/${opId}`, {
+      auth: 'approval',
+      body: { decision: 'cancel', approverId: tokens.approverId },
     });
   const getPost = async (id) => {
     const r = await call('GET', `/api/agent/posts/${id}`);
@@ -687,7 +694,17 @@ export function createSmoke({
 
       // (d) reissue
       const d = await publish(version);
-      const re = await reissue(d.json.operation.id);
+      check(
+        'reissue without the current value',
+        '400:invalid_request',
+        outcome(await reissue(d.json.operation.id)),
+      );
+      check(
+        'reissue with a wrong value',
+        '403:approval_mismatch',
+        outcome(await reissue(d.json.operation.id, 'z'.repeat(43))),
+      );
+      const re = await reissue(d.json.operation.id, d.json.approval.nonce);
       check(
         'reissue',
         [200, true, true, true],
@@ -706,7 +723,7 @@ export function createSmoke({
       check(
         'reissue again within 30s',
         '429:reissue_too_soon',
-        outcome(await reissue(d.json.operation.id)),
+        outcome(await reissue(d.json.operation.id, re.json.approval.nonce)),
       );
       check(
         'old approval value is dead',
@@ -730,7 +747,7 @@ export function createSmoke({
       check(
         'reissue a decided operation',
         '409:already_decided',
-        outcome(await reissue(a.json.operation.id)),
+        outcome(await reissue(a.json.operation.id, a.json.approval.nonce)),
       );
       check('hide again', 'run', outcome(await hide(5)));
       version = 6;
@@ -740,7 +757,7 @@ export function createSmoke({
         const e = await publish(version);
         const [ap, rs] = await both(
           () => decide(e, 'approve'),
-          () => reissue(e.json.operation.id),
+          () => reissue(e.json.operation.id, e.json.approval.nonce),
         );
         const approvedFirst =
           ap.status === 200 &&
@@ -811,9 +828,14 @@ export function createSmoke({
         );
       check('expired', 'EXPIRED', (await getOp(state.expiry.opId))?.status);
       check(
-        'reissue after expiry',
+        'cancel after expiry',
         '410:expired',
-        outcome(await reissue(state.expiry.opId)),
+        outcome(await cancelById(state.expiry.opId)),
+      );
+      check(
+        'reissue with an unknown value (the value is not kept)',
+        '403:approval_mismatch',
+        outcome(await reissue(state.expiry.opId, 'z'.repeat(43))),
       );
       const g = await getPost(state.expiry.postId);
       check(
@@ -1056,20 +1078,12 @@ export function createSmoke({
           o.status === 'PENDING_APPROVAL',
       );
       for (const o of pending) {
-        let r = await reissue(o.id);
-        if (r.status === 429) {
-          await sleep(31_000);
-          r = await reissue(o.id);
-        }
+        const r = await cancelById(o.id);
         if (r.status === 200) {
-          const c = await decide(
-            { json: { operation: o, approval: r.json.approval } },
-            'cancel',
-          );
           check(
             `cancel pending ${o.id.slice(0, 8)}`,
             'CANCELLED',
-            c.json?.approval?.status,
+            r.json?.approval?.status,
           );
         } else
           check(

@@ -137,14 +137,41 @@ export function memoryStore(
       );
       return r ? view(r) : null;
     },
-    async reissueNonce(id, nonceHash) {
+    async findDuplicates({ actor, dupKey, lookbackMs, pending, limit }) {
+      const t = now();
+      return [...state.ops.values()]
+        .filter(
+          (o) =>
+            o.resourceType === 'POST' &&
+            o.action === 'CREATE' &&
+            o.payload.meta?.actor === actor &&
+            o.payload.meta?.dupKey === dupKey &&
+            o.createdAt > t - lookbackMs &&
+            ((o.status === 'SUCCEEDED' &&
+              state.posts.get(o.resourceId) &&
+              !state.posts.get(o.resourceId).deleted) ||
+              (pending &&
+                ['PENDING_APPROVAL', 'APPROVED'].includes(o.status) &&
+                o.expiresAt > t)),
+        )
+        .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1))
+        .slice(0, limit)
+        .map((o) => ({
+          operationId: o.id,
+          status: o.status,
+          postId: o.status === 'SUCCEEDED' ? o.resourceId : null,
+          createdAt: o.createdAt,
+        }));
+    },
+    async reissueNonce(id, currentNonceHash, nonceHash) {
       if (hooks.beforeReissue) await hooks.beforeReissue(id);
       const r = state.ops.get(id);
       if (
         !r ||
         r.status !== 'PENDING_APPROVAL' ||
         !r.requiresApproval ||
-        !(r.expiresAt > now())
+        !(r.expiresAt > now()) ||
+        r.approvalNonceHash !== currentNonceHash
       )
         return null;
       const next = { ...r, approvalNonceHash: nonceHash };
@@ -219,9 +246,10 @@ export function memoryStore(
         }
       return n;
     },
-    async list({ resourceId, limit }) {
+    async list({ resourceId, statuses = null, limit }) {
       return [...state.ops.values()]
         .filter((r) => resourceId === null || r.resourceId === resourceId)
+        .filter((r) => statuses === null || statuses.includes(r.status))
         .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1))
         .slice(0, limit)
         .map(view);

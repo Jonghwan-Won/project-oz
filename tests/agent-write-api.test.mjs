@@ -405,13 +405,24 @@ test('reissue route: approval token only, hidden while switched off, other metho
   );
   const { operation, approval } = await res.json();
   const path = `/api/agent/approvals/${operation.id}/reissue`;
+  const withNonce = { approverId: APPROVER, nonce: approval.nonce };
   const byAgent = await reissue.POST(
-    call(AGENT, { approverId: APPROVER }, { path }),
+    call(AGENT, withNonce, { path }),
     params(operation.id),
   );
   assert.equal(byAgent.status, 401, 'the general token cannot reissue');
-  const ok = await reissue.POST(
+  const noNonce = await reissue.POST(
     call(APPROVAL, { approverId: APPROVER }, { path }),
+    params(operation.id),
+  );
+  assert.equal(noNonce.status, 400, 'the approval token alone is not enough');
+  const wrong = await reissue.POST(
+    call(APPROVAL, { approverId: APPROVER, nonce: 'z'.repeat(43) }, { path }),
+    params(operation.id),
+  );
+  assert.equal(wrong.status, 403);
+  const ok = await reissue.POST(
+    call(APPROVAL, withNonce, { path }),
     params(operation.id),
   );
   assert.equal(ok.status, 200);
@@ -438,8 +449,87 @@ test('reissue route: approval token only, hidden while switched off, other metho
     assert.equal((await reissue[m]()).status, 404, m);
   const off = app({ ...env, AGENT_API_WRITES_ENABLED: 'false' });
   const hidden = await off.reissue.POST(
-    call(APPROVAL, { approverId: APPROVER }, { path }),
+    call(APPROVAL, withNonce, { path }),
     params(operation.id),
   );
   assert.equal(hidden.status, 404);
+});
+
+test('cancel route (M6.2): nonce not needed but the approval token is; the general token never cancels', async () => {
+  const { store, ops, approvals } = app();
+  const post = store.addPost({ isVisible: true });
+  const res = await ops.POST(
+    call(AGENT, {
+      source: 'telegram',
+      requestId: 'tg-cancel-0001',
+      kind: 'post.delete',
+      targets: [{ postId: post.id, baseVersion: 1 }],
+    }),
+  );
+  const { operation } = await res.json();
+  const path = `/api/agent/approvals/${operation.id}`;
+  const body = { decision: 'cancel', approverId: APPROVER };
+  const byAgent = await approvals.POST(
+    call(AGENT, body, { path }),
+    params(operation.id),
+  );
+  assert.equal(byAgent.status, 401, 'the general token cannot cancel');
+  const wrongApprover = await approvals.POST(
+    call(APPROVAL, { ...body, approverId: '7654321' }, { path }),
+    params(operation.id),
+  );
+  assert.equal(wrongApprover.status, 403);
+  assert.equal(store.ops.get(operation.id).status, 'PENDING_APPROVAL');
+  const ok = await approvals.POST(
+    call(APPROVAL, body, { path }),
+    params(operation.id),
+  );
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).approval.status, 'CANCELLED');
+  assert.equal(store.posts.get(post.id).deleted, false);
+  // approving needs the nonce, whatever the decision field says
+  const noNonce = await approvals.POST(
+    call(APPROVAL, { decision: 'approve', approverId: APPROVER }, { path }),
+    params(operation.id),
+  );
+  assert.equal(noNonce.status, 400);
+});
+
+test('history route (M6.2): status filter, same read token, no secrets in any response', async () => {
+  const { store, ops } = app();
+  const post = store.addPost({ isVisible: true });
+  const res = await ops.POST(
+    call(AGENT, {
+      source: 'telegram',
+      requestId: 'tg-filter-0001',
+      kind: 'post.delete',
+      targets: [{ postId: post.id, baseVersion: 1 }],
+    }),
+  );
+  const { approval } = await res.json();
+  const list = async (query, token = AGENT) =>
+    ops.GET(
+      call(token, undefined, {
+        method: 'GET',
+        path: `/api/agent/operations${query}`,
+      }),
+    );
+  const all = await list('');
+  assert.equal(all.status, 200);
+  const pending = await list('?status=PENDING_APPROVAL');
+  const rows = (await pending.json()).operations;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'PENDING_APPROVAL');
+  assert.equal(
+    (await (await list('?status=SUCCEEDED')).json()).operations.length,
+    0,
+  );
+  assert.equal((await list('?status=bogus')).status, 400);
+  assert.equal((await list('?status=PENDING_APPROVAL', APPROVAL)).status, 401);
+  const text = JSON.stringify([
+    await (await list('')).json(),
+    await (await list('?status=PENDING_APPROVAL')).json(),
+  ]);
+  assert.equal(text.includes(approval.nonce), false);
+  assert.equal(text.includes(approval.contentHash), false);
 });

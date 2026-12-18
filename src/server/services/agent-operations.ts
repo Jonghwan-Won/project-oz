@@ -6,6 +6,7 @@ import {
   approvalReason,
   convertBodies,
   digestRequest,
+  duplicateKey,
   hashOf,
   OperationError,
   parseOperationRequest,
@@ -44,9 +45,25 @@ import {
  * actor는 인증된 토큰에서 라우트가 정한다 (요청 본문의 source가 아니다). 그래서 source를 바꿔도 집계를 피할 수 없다.
  *
  * 승인 권한 분리: 승인은 `decide`로만 한다. 라우트는 승인 전용 토큰으로만 이 함수를 부른다.
- * 승인값 재발급(`reissue`)도 승인 전용 토큰 라우트에서만 부른다. 대기 중이고 만료 전인 작업만 승인값 해시를 바꾼다
- * (이전 값은 즉시 무효, 만료 시각·내용 해시·대상 version은 그대로). 같은 요청 재전송은 승인값을 다시 주지 않는다.
- * 승인 nonce 원문은 등록 응답에 한 번만 나가고 DB에는 해시만 남는다. 조회 응답에는 nonce, 해시, 본문을 넣지 않는다.
+ *  - 승인(approve): 승인자, 현재 nonce, contentHash가 모두 맞아야 한다. contentHash는 내용 무결성 확인용이고 인증 수단이 아니다.
+ *  - 취소(cancel): 승인 전용 토큰과 승인자만 필요하다 (nonce 없이 가능). 위험을 줄이는 방향이라 조건을 완화했다.
+ *    nonce나 contentHash를 같이 보내면 그 값도 맞아야 한다. 승인 대기 상태에서만 취소된다.
+ *  - 재발급(`reissue`): 승인 전용 토큰, 승인자, **현재 nonce**가 필요하다. 대기 중이고 만료 전인 작업만 승인값 해시를 바꾼다
+ *    (이전 값은 즉시 무효, 만료 시각·내용 해시·대상 version은 그대로). 같은 요청 재전송은 승인값을 다시 주지 않는다.
+ *    현재 nonce를 모르면(등록 응답 유실, 재발급 응답 유실, 상태 파일 분실, 재시작 뒤 복구 실패) 재발급하지 않는다.
+ *    이 경우 조건을 풀지 않고 작업 상태를 확인해 취소하거나 만료를 기다린 뒤 **새 requestId로** 다시 요청한다
+ *    (같은 requestId로 보내면 취소·만료된 기존 작업이 그대로 돌아온다).
+ *
+ * API 계약: 등록 응답(202)의 `approval.nonce`, `approval.contentHash`와 재발급 응답의 `approval`은 승인 처리기만 쓰는
+ * 비밀이다. 플러그인은 이를 모델이 보는 도구 결과, 로그, 메시지에 넣지 않는다 (모델에는 작업 ID, 상태, 요약만 준다).
+ * 승인 nonce 원문은 등록과 재발급 응답에 한 번만 나가고 DB에는 해시만 남는다. 조회 응답에는 nonce, 해시, 본문을 넣지 않는다.
+ *
+ * 중복 작성: 새 글 작성 요청의 내용(제목, 요약, Markdown, 언어별)이 같은 호출 주체의 최근 24시간 안 작성 작업과 같으면
+ * 승인(`duplicate_create`)으로 올린다. 비교 대상은 삭제되지 않은 글을 만든 성공 작업과 아직 유효한 대기·승인 작업이다.
+ * 같은 requestId의 재전송은 기존 결과를 돌려준다. 모델이 켤 수 있는 우회 값은 없고, 허용은 사용자의 승인으로만 한다.
+ * 등록 때의 검사만으로는 승인 대기 중에 생긴 변화를 알 수 없으므로, 승인 후 실행 직전에 호출 주체 잠금을 잡고 다시 검사한다.
+ * 카드에 없던 새 중복이 생겼으면 실행하지 않고 STALE(duplicate_changed)로 닫는다. 카드에 기록된 중복은 사용자가 보고
+ * 승인한 것이므로 다시 묻지 않는다. 그래서 다시 요청하면 새 카드가 현재 중복을 기록하고, 승인이 끝없이 반복되지 않는다.
  */
 export type OperationStatus =
   | 'PENDING_APPROVAL'
@@ -57,6 +74,16 @@ export type OperationStatus =
   | 'SUCCEEDED'
   | 'FAILED'
   | 'STALE';
+export const OPERATION_STATUSES = [
+  'PENDING_APPROVAL',
+  'APPROVED',
+  'CANCELLED',
+  'EXPIRED',
+  'RUNNING',
+  'SUCCEEDED',
+  'FAILED',
+  'STALE',
+] as const;
 type Time = Date | string | null;
 export type OperationPayload = {
   v: 2;
@@ -64,7 +91,14 @@ export type OperationPayload = {
   requestHash: string;
   request: RequestDigest;
   /** 등록한 호출 주체와 승인 사유 (승인 대상일 때). */
-  meta: { actor: string; approvalReason?: ApprovalReason };
+  meta: {
+    actor: string;
+    approvalReason?: ApprovalReason;
+    /** 새 글 작성 요청의 내용 키 (원문이 아니라 정규화한 내용의 SHA-256). */
+    dupKey?: string;
+    /** 등록 때 알려진 같은 내용의 작업 ID (최신순, 상한 있음). 사용자가 카드에서 본 중복이다. */
+    duplicateOf?: string[];
+  };
   plan: PostPlan;
 };
 /** v2 이전 형식. 새로 만들지 않고 읽기만 한다. */
@@ -122,6 +156,14 @@ export type Transition = {
   resourceId?: string | null;
   errorCode?: string;
 };
+/** 같은 내용으로 새 글을 만든(또는 만들려는) 작업. 삭제된 글을 만든 작업은 포함하지 않는다. */
+export type DuplicateOp = {
+  operationId: string;
+  status: 'PENDING_APPROVAL' | 'APPROVED' | 'SUCCEEDED';
+  /** 성공한 작업이 만든 글의 ID. 대기 중이면 null. */
+  postId: string | null;
+  createdAt: Time;
+};
 export class DuplicateRequestError extends Error {}
 
 /** 저장소. 실제 구현은 agent-operation-store.ts (PostgreSQL), 테스트는 메모리 구현. */
@@ -135,12 +177,24 @@ export interface OperationTx {
     windowMs: number;
     groupLookbackMs: number;
   }): Promise<RecentTargets>;
+  /** 같은 호출 주체의 같은 내용(dupKey) 새 글 작성 작업, 최신순. pending이면 유효한 대기·승인 작업도 포함한다. */
+  findDuplicates(query: {
+    actor: string;
+    dupKey: string;
+    lookbackMs: number;
+    pending: boolean;
+    limit: number;
+  }): Promise<DuplicateOp[]>;
   findByRequest(
     source: string,
     requestId: string,
   ): Promise<OperationRow | null>;
-  /** 승인 대기이고 만료 전(DB 시각)일 때만 승인값 해시를 바꾼다. 아니면 null. */
-  reissueNonce(id: string, nonceHash: string): Promise<OperationRow | null>;
+  /** 승인 대기, 만료 전(DB 시각), 현재 승인값 해시가 같을 때만 새 해시로 바꾼다. 아니면 null. */
+  reissueNonce(
+    id: string,
+    currentNonceHash: string,
+    nextNonceHash: string,
+  ): Promise<OperationRow | null>;
   lock(id: string): Promise<OperationRow | null>;
   /** 시각 필드는 상태에 맞춰 저장소가 채운다 (DB now()). (source, requestId) 중복이면 DuplicateRequestError. */
   insert(op: NewOperation): Promise<OperationRow>;
@@ -154,6 +208,8 @@ export interface OperationTx {
   expireDue(): Promise<number>;
   list(filter: {
     resourceId: string | null;
+    /** null이면 모든 상태 */
+    statuses: OperationStatus[] | null;
     limit: number;
   }): Promise<OperationRow[]>;
   /** 대상 게시글을 ID 순서로 잠그고 읽는다 (삭제된 글 포함). */
@@ -364,10 +420,23 @@ export function createOperationService({
         await tx.lockActor(actor);
         const posts = await tx.lockPosts(targetIds(request));
         const planned = planPostOperation(request, bodies, posts);
+        // 새 글 작성만 해당. 호출 주체 잠금 안에서 보므로 같은 내용의 동시 등록도 한 줄로 서 있다.
+        const dupKey = duplicateKey(request);
+        const duplicates = dupKey
+          ? await tx.findDuplicates({
+              actor,
+              dupKey,
+              lookbackMs: APPROVAL_LIMITS.duplicateLookbackMs,
+              pending: true,
+              limit: APPROVAL_LIMITS.duplicateMaxTracked,
+            })
+          : [];
         const reason = approvalReason(
           planned,
           request,
-          planned.requiresApproval || request.requireApproval
+          planned.requiresApproval ||
+            request.requireApproval ||
+            duplicates.length
             ? { window: [], group: [] }
             : await tx.recentTargets({
                 actor,
@@ -375,6 +444,7 @@ export function createOperationService({
                 windowMs: APPROVAL_LIMITS.windowMs,
                 groupLookbackMs: APPROVAL_LIMITS.groupLookbackMs,
               }),
+          duplicates.length > 0,
         );
         const requiresApproval = reason !== null;
         if (requiresApproval && !scopes.has('posts:write'))
@@ -385,7 +455,14 @@ export function createOperationService({
           v: 2,
           requestHash,
           request: digestRequest(request),
-          meta: { actor, ...(reason ? { approvalReason: reason } : {}) },
+          meta: {
+            actor,
+            ...(reason ? { approvalReason: reason } : {}),
+            ...(dupKey ? { dupKey } : {}),
+            ...(duplicates.length
+              ? { duplicateOf: duplicates.map((d) => d.operationId) }
+              : {}),
+          },
           plan: planned.plan,
         };
         // DB 제약(payload 256KB, jsonb 텍스트 기준)보다 여유 있게 막는다.
@@ -421,11 +498,22 @@ export function createOperationService({
             status: 202,
             body: {
               operation: operationView(row),
+              // nonce와 contentHash는 승인 처리기 전용이다. 모델에게 전달하는 결과에 넣지 않는다.
               approval: {
                 nonce: secret,
                 contentHash: row.contentHash,
                 expiresAt: iso(row.expiresAt),
               },
+              ...(duplicates.length
+                ? {
+                    duplicates: duplicates.slice(0, 5).map((d) => ({
+                      operationId: d.operationId,
+                      status: d.status,
+                      postId: d.postId,
+                      createdAt: iso(d.createdAt),
+                    })),
+                  }
+                : {}),
             },
           };
         }
@@ -502,6 +590,24 @@ export function createOperationService({
           return tx.transition(id, 'APPROVED', 'STALE', {
             errorCode: 'content_mismatch',
           });
+        const meta = 'meta' in row.payload ? row.payload.meta : undefined;
+        if (meta?.dupKey && ACTOR.test(meta.actor)) {
+          // 등록 이후 같은 내용의 글이 실제로 생겼는지 실행 직전에 다시 본다. 호출 주체 잠금으로 다른 등록과
+          // 다른 승인 실행을 한 줄로 세운다 (둘이 동시에 실행되어 둘 다 통과하는 일이 없다).
+          await tx.lockActor(meta.actor);
+          const known = new Set(meta.duplicateOf ?? []);
+          const now = await tx.findDuplicates({
+            actor: meta.actor,
+            dupKey: meta.dupKey,
+            lookbackMs: APPROVAL_LIMITS.duplicateLookbackMs,
+            pending: false,
+            limit: APPROVAL_LIMITS.duplicateMaxTracked,
+          });
+          if (now.some((d) => !known.has(d.operationId)))
+            return tx.transition(id, 'APPROVED', 'STALE', {
+              errorCode: 'duplicate_changed',
+            });
+        }
         const posts = await tx.lockPosts(planIds(row.payload.plan));
         if (!unchanged(row.payload.plan, posts))
           return tx.transition(id, 'APPROVED', 'STALE', {
@@ -538,30 +644,43 @@ export function createOperationService({
         (k) => !['decision', 'nonce', 'contentHash', 'approverId'].includes(k),
       ) ||
       (input.decision !== 'approve' && input.decision !== 'cancel') ||
-      typeof input.nonce !== 'string' ||
-      !NONCE.test(input.nonce) ||
-      typeof input.contentHash !== 'string' ||
-      !HEX64.test(input.contentHash) ||
       typeof input.approverId !== 'string' ||
       !APPROVER_ID.test(input.approverId)
+    )
+      return fail(400, 'invalid_request');
+    const decision = input.decision;
+    // 승인은 nonce와 contentHash가 필수다. 취소는 없어도 되지만, 보냈다면 형식이 맞아야 하고 값도 맞아야 한다.
+    const nonceOk = typeof input.nonce === 'string' && NONCE.test(input.nonce);
+    const hashOk =
+      typeof input.contentHash === 'string' && HEX64.test(input.contentHash);
+    if (
+      decision === 'approve'
+        ? !nonceOk || !hashOk
+        : (input.nonce !== undefined && !nonceOk) ||
+          (input.contentHash !== undefined && !hashOk)
     )
       return fail(400, 'invalid_request');
     const approverHash = sha256(input.approverId);
     if (!sameHex(config.approverSha256, approverHash))
       return fail(403, 'approver_mismatch');
-    const decision = input.decision;
-    const nonceHash = sha256(input.nonce);
-    const contentHash = input.contentHash;
+    const nonceHash = nonceOk ? sha256(input.nonce as string) : null;
+    const contentHash = hashOk ? (input.contentHash as string) : null;
 
     const first = await store.transaction(
       async (tx): Promise<ServiceResult | { approvedNow: boolean }> => {
         await tx.expireDue();
         const row = await tx.lock(id.toLowerCase());
         if (!row || !row.requiresApproval) return fail(404, 'not_found');
+        // 승인: 현재 nonce와 contentHash가 모두 맞고 저장된 내용이 그대로여야 한다 (무결성).
+        // 취소: 값을 보냈을 때만 맞는지 본다. 취소는 승인 대기 상태에서만 일어나므로 아래 상태 확인이 조건이다.
         if (
-          !sameHex(row.approvalNonceHash, nonceHash) ||
-          row.contentHash !== contentHash ||
-          hashOf(row.payload) !== row.contentHash
+          decision === 'approve'
+            ? !sameHex(row.approvalNonceHash, nonceHash!) ||
+              row.contentHash !== contentHash ||
+              hashOf(row.payload) !== row.contentHash
+            : (nonceHash !== null &&
+                !sameHex(row.approvalNonceHash, nonceHash)) ||
+              (contentHash !== null && row.contentHash !== contentHash)
         )
           return fail(403, 'approval_mismatch');
         if (row.status === 'EXPIRED')
@@ -577,7 +696,10 @@ export function createOperationService({
                 approvalChannel: 'telegram',
               },
             );
-            log('agent.operation.cancelled', { id: row.id });
+            log('agent.operation.cancelled', {
+              id: row.id,
+              withNonce: nonceHash !== null,
+            });
             return {
               status: 200,
               body: {
@@ -641,7 +763,8 @@ export function createOperationService({
 
   /**
    * 승인값 재발급. 승인 전용 토큰으로 인증된 라우트에서, 사용자의 명시적인 복구 요청으로만 부른다.
-   * 본문: { approverId }. 응답의 nonce는 호출한 플러그인만 받는다 (조회, 이력, 로그에는 없다).
+   * 본문: { approverId, nonce } (nonce는 지금 유효한 승인값). 응답의 nonce는 호출한 플러그인만 받는다 (조회, 이력, 로그에는 없다).
+   * 현재 nonce를 모르면 재발급하지 않는다: 취소하거나 만료를 기다린 뒤 새 requestId로 다시 요청한다.
    */
   async function reissue(id: string, body: unknown): Promise<ServiceResult> {
     const config = approval();
@@ -651,13 +774,16 @@ export function createOperationService({
     if (
       !input ||
       typeof input !== 'object' ||
-      Object.keys(input).some((k) => k !== 'approverId') ||
+      Object.keys(input).some((k) => !['approverId', 'nonce'].includes(k)) ||
       typeof input.approverId !== 'string' ||
-      !APPROVER_ID.test(input.approverId)
+      !APPROVER_ID.test(input.approverId) ||
+      typeof input.nonce !== 'string' ||
+      !NONCE.test(input.nonce)
     )
       return fail(400, 'invalid_request');
     if (!sameHex(config.approverSha256, sha256(input.approverId)))
       return fail(403, 'approver_mismatch');
+    const currentHash = sha256(input.nonce);
     const key = id.toLowerCase();
     const t = now();
     for (const [k, at] of reissuedAt)
@@ -671,6 +797,9 @@ export function createOperationService({
         await tx.expireDue();
         const row = await tx.lock(key);
         if (!row || !row.requiresApproval) return fail(404, 'not_found');
+        // 현재 nonce를 먼저 확인한다: 모르는 쪽은 작업 상태도 알 수 없다 (상태 응답보다 앞선다).
+        if (!sameHex(row.approvalNonceHash, currentHash))
+          return fail(403, 'approval_mismatch');
         if (row.status === 'EXPIRED')
           return fail(410, 'expired', { operation: operationView(row) });
         if (row.status !== 'PENDING_APPROVAL')
@@ -679,7 +808,7 @@ export function createOperationService({
           });
         if (hashOf(row.payload) !== row.contentHash)
           return fail(409, 'content_mismatch');
-        const next = await tx.reissueNonce(key, sha256(secret));
+        const next = await tx.reissueNonce(key, currentHash, sha256(secret));
         if (!next) return fail(409, 'already_decided');
         return {
           status: 200,
@@ -715,21 +844,32 @@ export function createOperationService({
   }
 
   async function list(params: URLSearchParams): Promise<ServiceResult> {
-    const known = new Set(['resourceId', 'limit']);
+    const known = new Set(['resourceId', 'status', 'limit']);
     const resourceId = params.get('resourceId');
     const limitText = params.get('limit') ?? '20';
+    // status: 상태 이름 하나 또는 쉼표로 구분한 여러 개 (예: PENDING_APPROVAL). 없으면 모든 상태.
+    const statusText = params.get('status');
+    const statuses = statusText === null ? null : statusText.split(',');
     if (
       [...params.keys()].some((k) => !known.has(k)) ||
+      params.getAll('status').length > 1 ||
       (resourceId !== null && !uuid(resourceId)) ||
       !/^\d{1,3}$/.test(limitText) ||
       Number(limitText) < 1 ||
-      Number(limitText) > 100
+      Number(limitText) > 100 ||
+      (statuses !== null &&
+        (statuses.length > OPERATION_STATUSES.length ||
+          new Set(statuses).size !== statuses.length ||
+          !statuses.every((v) =>
+            (OPERATION_STATUSES as readonly string[]).includes(v),
+          )))
     )
       return fail(400, 'invalid_query');
     const rows = await store.transaction(async (tx) => {
       await tx.expireDue();
       return tx.list({
         resourceId: resourceId?.toLowerCase() ?? null,
+        statuses: statuses as OperationStatus[] | null,
         limit: Number(limitText),
       });
     });

@@ -342,9 +342,17 @@ export const APPROVAL_LIMITS = Object.freeze({
   groupLookbackMs: 60 * 60_000,
   /** 승인값 재발급 최소 간격 (서버 메모리 기준, 보조 수단). */
   reissueIntervalMs: 30_000,
+  /** 같은 내용의 새 글 작성을 중복으로 보는 기간 (생성 요청 시각 기준, 경계 시각 자체는 제외). */
+  duplicateLookbackMs: 24 * 60 * 60_000,
+  /** 중복으로 기록하고 비교하는 작업 수의 상한 (최신순). 등록과 실행 직전 검사가 같은 값을 쓴다. */
+  duplicateMaxTracked: 20,
 });
 export type ApprovalReason =
-  'policy' | 'requested' | 'group_multi_target' | 'window_limit';
+  | 'policy'
+  | 'requested'
+  | 'duplicate_create'
+  | 'group_multi_target'
+  | 'window_limit';
 /** 승인 없이 실행되어 성공한 최근 작업의 대상 ID (중복 제거 전이어도 된다). */
 export type RecentTargets = {
   window: readonly string[];
@@ -359,9 +367,12 @@ export function approvalReason(
   planned: Pick<PlannedOperation, 'requiresApproval' | 'resourceId'>,
   request: PostOperationRequest,
   recent: RecentTargets,
+  /** 같은 호출 주체가 최근 같은 내용으로 새 글을 만든(또는 만들려는) 작업이 있다. */
+  duplicate = false,
 ): ApprovalReason | null {
   if (planned.requiresApproval) return 'policy';
   if (request.requireApproval) return 'requested';
+  if (duplicate) return 'duplicate_create';
   const target = planned.resourceId;
   const withThis = (ids: readonly string[]) =>
     target ? new Set([...ids, target]).size : new Set(ids).size + 1;
@@ -373,6 +384,45 @@ export function approvalReason(
   if (withThis(recent.window) > APPROVAL_LIMITS.maxTargetsInWindow)
     return 'window_limit';
   return null;
+}
+
+// ------------------------------------------------------------ duplicate creation
+const nfc = (value: string) => value.normalize('NFC');
+/** 제목, 요약: 의미 있는 공백이 없으므로 앞뒤를 지우고 연속 공백을 하나로 만든다. */
+const plainText = (value: string) => nfc(value).trim().replace(/\s+/g, ' ');
+/**
+ * Markdown: 줄 끝 문자와 유니코드 정규형만 맞추고, 문서 앞의 빈 줄과 문서 끝의 공백만 지운다.
+ * 코드 블록, 들여쓰기, 줄 안의 공백은 의미가 있으므로 그대로 둔다 (다르면 다른 글로 본다).
+ */
+const markdownText = (value: string) =>
+  nfc(value)
+    .replace(/\r\n?/g, '\n')
+    .replace(/^(?:[ \t]*\n)+/, '')
+    .replace(/\s+$/, '');
+/**
+ * 새 글 작성 요청의 중복 판정 키. 비교 대상은 "요청 내용"(제목, 요약, Markdown)이고 분류와 공개 여부는 제외한다.
+ * 제공한 언어의 집합이 다르면 키도 다르다 (한 언어만 같은 요청은 중복이 아니다).
+ * 수정 요청이나 대상 글이 있는 요청은 null이다. 비교는 작성 당시의 요청 내용 기준이고, 나중에 글이 수정되어도 바뀌지 않는다.
+ */
+export function duplicateKey(request: PostOperationRequest): string | null {
+  if (request.kind !== 'post.save' || request.postId) return null;
+  const locales: Record<string, unknown> = {};
+  for (const locale of ['ko', 'en'] as const) {
+    const copy = request.translations[locale];
+    if (!copy) continue;
+    const title = copy.title === undefined ? '' : plainText(copy.title);
+    const summary = copy.summary === undefined ? '' : plainText(copy.summary);
+    const markdown =
+      copy.markdown === undefined ? '' : markdownText(copy.markdown);
+    locales[locale] = {
+      ...(title ? { title } : {}),
+      ...(summary ? { summary } : {}),
+      ...(markdown ? { markdown } : {}),
+    };
+  }
+  return Object.keys(locales).length
+    ? hashOf({ v: 1, translations: locales })
+    : null;
 }
 
 /**
