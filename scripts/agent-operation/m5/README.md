@@ -40,16 +40,36 @@
 
 ## 순서
 
-| 단계 | 명령                                                       | 성공 기준                                       |
-| ---- | ---------------------------------------------------------- | ----------------------------------------------- |
-| 준비 | NAS에서 개발 DB 백업                                       | 백업 파일, `.sha256` 파일, `pg_restore -l` 확인 |
-| M5.1 | `node scripts/agent-operation/m5/setup.mjs`                | 마지막 줄 `SETUP_DONE`                          |
-| M5.2 | 탐침 결과 확인 (필요하면 개발 서버 재시작)                 | `probe: dev server reloaded the settings`       |
-| M5.3 | `dbcheck.mjs identity`, `snapshot before`, `constraints`   | `DBCHECK_PASS`                                  |
-| M5.4 | `smoke.mjs new`, 이어서 각 단계 실행                       | 단계마다 `DONE <단계>`                          |
-| M5.5 | `dbcheck.mjs lock-test <runId>`, `dbcheck.mjs run <runId>` | `DBCHECK_PASS`                                  |
-| M5.6 | `smoke.mjs cleanup`, `snapshot after`, `compare`           | 모두 PASS                                       |
-| M5.7 | `node scripts/agent-operation/m5/restore.mjs`              | `RESTORE_DONE`, 탐침에서 쓰기 404, 읽기 401     |
+| 단계 | 명령                                                         | 성공 기준                                       |
+| ---- | ------------------------------------------------------------ | ----------------------------------------------- |
+| 준비 | NAS에서 개발 DB 백업                                         | 백업 파일, `.sha256` 파일, `pg_restore -l` 확인 |
+| M5.1 | `setup.mjs`                                                  | 마지막 줄 `SETUP_DONE`                          |
+| M5.2 | 필요하면 개발 서버 재시작                                    | 쓰기 경로가 토큰 없이 401                       |
+|      | `dbcheck identity`, `dbcheck snapshot before`                | `DBCHECK_PASS`                                  |
+|      | `smoke new`, `smoke regress`                                 | `DONE regress`                                  |
+| M5.3 | `dbcheck constraints`, `smoke private`                       | `DBCHECK_PASS`, `DONE private`                  |
+| M5.4 | `smoke approval`                                             | `DONE approval`                                 |
+|      | 15분 뒤 `smoke expiry`                                       | `DONE expiry`                                   |
+| M5.5 | `smoke concurrency`, `dbcheck lock-test <runId>`             | `DONE`, `DBCHECK_PASS`                          |
+| M5.6 | `smoke long`                                                 | `DONE long`                                     |
+|      | `smoke restore` (WAIT이면 안내한 시간 뒤 다시)               | `DONE restore`                                  |
+|      | `dbcheck run <runId>`                                        | `DBCHECK_PASS`                                  |
+| M5.7 | `smoke cleanup`                                              | `DONE cleanup`                                  |
+|      | `dbcheck snapshot after`, `dbcheck compare <before> <after>` | `DBCHECK_PASS`                                  |
+|      | `restore.mjs`                                                | `RESTORE_DONE`, 쓰기 404, 읽기 401              |
+
+- 표의 짧은 이름은 다음 명령을 뜻한다. 모두 프로젝트 폴더에서 실행한다.
+
+  | 짧은 이름     | 실제 명령                                                             |
+  | ------------- | --------------------------------------------------------------------- |
+  | `setup.mjs`   | `node scripts/agent-operation/m5/setup.mjs`                           |
+  | `restore.mjs` | `node scripts/agent-operation/m5/restore.mjs`                         |
+  | `smoke X`     | `node scripts/agent-operation/m5/smoke.mjs X --run <runId>`           |
+  | `dbcheck X`   | `node --env-file=.env.local scripts/agent-operation/m5/dbcheck.mjs X` |
+  - `smoke new`에는 `--run`을 붙이지 않는다.
+
+- `concurrency`는 10분 창이 비어 있어야 한다. `restore`는 한 대상 이상 여유가 있어야 한다.
+  - 위 순서대로 하면 `expiry`를 기다리는 동안 창이 비워진다.
 
 `dbcheck.mjs`는 `node --env-file=.env.local scripts/agent-operation/m5/dbcheck.mjs <mode>`로 실행한다.
 DB 비밀번호는 환경 파일에서 프로세스 메모리로만 읽고 출력하지 않는다. 관리자 계정은 쓰지 않는다.
