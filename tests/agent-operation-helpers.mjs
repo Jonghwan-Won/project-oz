@@ -137,6 +137,21 @@ export function memoryStore(
       );
       return r ? view(r) : null;
     },
+    async reissueNonce(id, nonceHash) {
+      if (hooks.beforeReissue) await hooks.beforeReissue(id);
+      const r = state.ops.get(id);
+      if (
+        !r ||
+        r.status !== 'PENDING_APPROVAL' ||
+        !r.requiresApproval ||
+        !(r.expiresAt > now())
+      )
+        return null;
+      const next = { ...r, approvalNonceHash: nonceHash };
+      checkOperation(next);
+      state.ops.set(id, next);
+      return view(next);
+    },
     async lock(id) {
       const r = state.ops.get(id);
       return r ? view(r) : null;

@@ -44,6 +44,8 @@ import {
  * actor는 인증된 토큰에서 라우트가 정한다 (요청 본문의 source가 아니다). 그래서 source를 바꿔도 집계를 피할 수 없다.
  *
  * 승인 권한 분리: 승인은 `decide`로만 한다. 라우트는 승인 전용 토큰으로만 이 함수를 부른다.
+ * 승인값 재발급(`reissue`)도 승인 전용 토큰 라우트에서만 부른다. 대기 중이고 만료 전인 작업만 승인값 해시를 바꾼다
+ * (이전 값은 즉시 무효, 만료 시각·내용 해시·대상 version은 그대로). 같은 요청 재전송은 승인값을 다시 주지 않는다.
  * 승인 nonce 원문은 등록 응답에 한 번만 나가고 DB에는 해시만 남는다. 조회 응답에는 nonce, 해시, 본문을 넣지 않는다.
  */
 export type OperationStatus =
@@ -137,6 +139,8 @@ export interface OperationTx {
     source: string,
     requestId: string,
   ): Promise<OperationRow | null>;
+  /** 승인 대기이고 만료 전(DB 시각)일 때만 승인값 해시를 바꾼다. 아니면 null. */
+  reissueNonce(id: string, nonceHash: string): Promise<OperationRow | null>;
   lock(id: string): Promise<OperationRow | null>;
   /** 시각 필드는 상태에 맞춰 저장소가 채운다 (DB now()). (source, requestId) 중복이면 DuplicateRequestError. */
   insert(op: NewOperation): Promise<OperationRow>;
@@ -243,11 +247,14 @@ export function createOperationService({
   store,
   approval,
   nonce = () => randomBytes(32).toString('base64url'),
+  now = () => Date.now(),
   log = () => {},
 }: {
   store: OperationStore;
   approval: () => ApprovalConfig;
   nonce?: () => string;
+  /** 재발급 간격 제한용 시계 (서버 메모리 기준). */
+  now?: () => number;
   log?: (
     event: string,
     fields: Record<string, string | number | boolean | undefined>,
@@ -629,6 +636,73 @@ export function createOperationService({
     };
   }
 
+  /** 작업 ID → 마지막 재발급 시각 (서버 메모리, 재시작하면 비워진다. 보조 수단). */
+  const reissuedAt = new Map<string, number>();
+
+  /**
+   * 승인값 재발급. 승인 전용 토큰으로 인증된 라우트에서, 사용자의 명시적인 복구 요청으로만 부른다.
+   * 본문: { approverId }. 응답의 nonce는 호출한 플러그인만 받는다 (조회, 이력, 로그에는 없다).
+   */
+  async function reissue(id: string, body: unknown): Promise<ServiceResult> {
+    const config = approval();
+    if (!config) return fail(404, 'not_found');
+    if (!uuid(id)) return fail(404, 'not_found');
+    const input = body as Record<string, unknown> | null;
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      Object.keys(input).some((k) => k !== 'approverId') ||
+      typeof input.approverId !== 'string' ||
+      !APPROVER_ID.test(input.approverId)
+    )
+      return fail(400, 'invalid_request');
+    if (!sameHex(config.approverSha256, sha256(input.approverId)))
+      return fail(403, 'approver_mismatch');
+    const key = id.toLowerCase();
+    const t = now();
+    for (const [k, at] of reissuedAt)
+      if (t - at >= APPROVAL_LIMITS.reissueIntervalMs) reissuedAt.delete(k);
+    if (reissuedAt.has(key)) return fail(429, 'reissue_too_soon');
+    reissuedAt.set(key, t); // 동시에 두 번 들어와도 하나만 진행한다
+    const secret = nonce();
+    let result: ServiceResult;
+    try {
+      result = await store.transaction(async (tx): Promise<ServiceResult> => {
+        await tx.expireDue();
+        const row = await tx.lock(key);
+        if (!row || !row.requiresApproval) return fail(404, 'not_found');
+        if (row.status === 'EXPIRED')
+          return fail(410, 'expired', { operation: operationView(row) });
+        if (row.status !== 'PENDING_APPROVAL')
+          return fail(409, 'already_decided', {
+            operation: operationView(row),
+          });
+        if (hashOf(row.payload) !== row.contentHash)
+          return fail(409, 'content_mismatch');
+        const next = await tx.reissueNonce(key, sha256(secret));
+        if (!next) return fail(409, 'already_decided');
+        return {
+          status: 200,
+          body: {
+            operation: operationView(next),
+            approval: {
+              nonce: secret,
+              contentHash: next.contentHash,
+              expiresAt: iso(next.expiresAt),
+            },
+          },
+        };
+      });
+    } catch (error) {
+      reissuedAt.delete(key);
+      throw error;
+    }
+    if (result.status === 200)
+      log('agent.operation.approval_reissued', { id: key });
+    else reissuedAt.delete(key);
+    return result;
+  }
+
   async function get(id: string): Promise<ServiceResult> {
     if (!uuid(id)) return fail(404, 'not_found');
     const row = await store.transaction(async (tx) => {
@@ -662,5 +736,5 @@ export function createOperationService({
     return { status: 200, body: { operations: rows.map(operationView) } };
   }
 
-  return { submit, decide, get, list };
+  return { submit, decide, reissue, get, list };
 }

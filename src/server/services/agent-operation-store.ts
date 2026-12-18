@@ -73,6 +73,19 @@ export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
         ).rows,
       );
     },
+    async reissueNonce(id, nonceHash) {
+      // 조건부 한 문장: 대기 중이고 만료 전일 때만 바꾼다. 만료 시각, 내용 해시, 대상 version은 건드리지 않는다.
+      return one(
+        (
+          await client.query(
+            `UPDATE "AgentOperation" SET "approvalNonceHash"=$2,"updatedAt"=now()
+            WHERE id=$1::uuid AND status='PENDING_APPROVAL' AND "requiresApproval" AND "expiresAt" > now()
+            RETURNING ${ROW}`,
+            [id, nonceHash],
+          )
+        ).rows,
+      );
+    },
     async lock(id) {
       return one(
         (

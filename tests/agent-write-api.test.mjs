@@ -170,6 +170,11 @@ function app(cfgEnv = env) {
     ops: load('src/app/api/agent/operations/route.ts', fakes, cfgEnv),
     op: load('src/app/api/agent/operations/[id]/route.ts', fakes, cfgEnv),
     approvals: load('src/app/api/agent/approvals/[id]/route.ts', fakes, cfgEnv),
+    reissue: load(
+      'src/app/api/agent/approvals/[id]/reissue/route.ts',
+      fakes,
+      cfgEnv,
+    ),
   };
 }
 const call = (
@@ -385,4 +390,56 @@ test('route: the counting key comes from the authenticated token, so switching t
   assert.ok(
     [...store.ops.values()].every((o) => o.payload.meta.actor === 'agent:dev'),
   );
+});
+
+test('reissue route: approval token only, hidden while switched off, other methods 404', async () => {
+  const { store, ops, reissue, approvals } = app();
+  const post = store.addPost({ isVisible: true });
+  const res = await ops.POST(
+    call(AGENT, {
+      source: 'telegram',
+      requestId: 'tg-reissue-0001',
+      kind: 'post.delete',
+      targets: [{ postId: post.id, baseVersion: 1 }],
+    }),
+  );
+  const { operation, approval } = await res.json();
+  const path = `/api/agent/approvals/${operation.id}/reissue`;
+  const byAgent = await reissue.POST(
+    call(AGENT, { approverId: APPROVER }, { path }),
+    params(operation.id),
+  );
+  assert.equal(byAgent.status, 401, 'the general token cannot reissue');
+  const ok = await reissue.POST(
+    call(APPROVAL, { approverId: APPROVER }, { path }),
+    params(operation.id),
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('cache-control'), 'no-store');
+  const fresh = (await ok.json()).approval;
+  assert.equal(fresh.contentHash, approval.contentHash);
+  assert.equal(fresh.expiresAt, approval.expiresAt);
+  const old = await approvals.POST(
+    call(
+      APPROVAL,
+      {
+        decision: 'approve',
+        nonce: approval.nonce,
+        contentHash: approval.contentHash,
+        approverId: APPROVER,
+      },
+      { path: `/api/agent/approvals/${operation.id}` },
+    ),
+    params(operation.id),
+  );
+  assert.equal(old.status, 403);
+  assert.equal(store.posts.get(post.id).deleted, false);
+  for (const m of ['GET', 'PUT', 'PATCH', 'DELETE'])
+    assert.equal((await reissue[m]()).status, 404, m);
+  const off = app({ ...env, AGENT_API_WRITES_ENABLED: 'false' });
+  const hidden = await off.reissue.POST(
+    call(APPROVAL, { approverId: APPROVER }, { path }),
+    params(operation.id),
+  );
+  assert.equal(hidden.status, 404);
 });
