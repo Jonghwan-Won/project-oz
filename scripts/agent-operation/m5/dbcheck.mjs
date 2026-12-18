@@ -6,6 +6,7 @@
 //   node --env-file=.env.local scripts/agent-operation/m5/dbcheck.mjs run <runId>
 //   node --env-file=.env.local scripts/agent-operation/m5/dbcheck.mjs constraints
 //   node --env-file=.env.local scripts/agent-operation/m5/dbcheck.mjs lock-test <runId>
+//   M6.2b: baseline | sql | lock-test2 <runId> | snapshot <label> [<runId to leave out>]
 //
 // Every mode first checks the connection is the expected DEV database, server and app account
 // (target.json outside the repo) and stops otherwise. identity, snapshot and run are read only.
@@ -13,6 +14,7 @@
 // lock-test holds the app's advisory lock in a transaction that only locks, then ROLLBACK.
 // Nothing here deletes, truncates or changes existing rows. Output: counts, statuses, hashes.
 import { createRequire } from 'node:module';
+import fs from 'node:fs';
 import path from 'node:path';
 import { TARGET_FILE, loadTarget } from '../expect.mjs';
 import {
@@ -85,7 +87,19 @@ export async function identity(q, dev, r) {
 }
 
 /** Counts and a fingerprint of every post that is not an M5 test post. Read only. */
-export async function snapshot(q) {
+/** What the DB must look like before M6.2b writes anything (the M5 end state, handoff doc 44/45). */
+export const M62B_BASELINE = Object.freeze({
+  postsTotal: 24,
+  /** 14 active existing posts (the 15 existing posts include 1 that was already soft-deleted before M5). */
+  postsActive: 14,
+  /** 1 existing soft-deleted post + 9 soft-deleted M5 test posts. */
+  postsDeleted: 10,
+  existingPosts: 15,
+  m5TestPosts: 9,
+  operationsTotal: 30,
+});
+
+export async function snapshot(q, { excludeRun = null } = {}) {
   const [posts] = await q(
     `select count(*)::int total, (count(*) filter (where "deletedAt" is null))::int active,
        (count(*) filter (where "deletedAt" is not null))::int deleted,
@@ -107,9 +121,20 @@ export async function snapshot(q) {
      where not exists (select 1 from "PostTranslation" t where t."postId"=p.id and t.title like '[M5 m5-%')
      order by p.id`,
   );
+  // Every operation row except this run's own, as one fingerprint (the earlier history must stay as it is).
+  const hist = await q(
+    `select id, "requestId", status::text s, "contentHash" h, action::text a, "resourceId" r, "errorCode" e,
+       ("approvalNonceHash" is not null) n
+     from "AgentOperation" where ($1::text is null or "requestId" not like $1) order by id`,
+    [excludeRun ? `${excludeRun}-%` : null],
+  );
   return {
     posts,
     translations: tr.n,
+    history: {
+      count: hist.length,
+      sha256: sha256(hist.map((x) => JSON.stringify(x)).join('\n')),
+    },
     operations: ops,
     m5Posts: Object.fromEntries(
       m5Posts.map((x) => [x.deleted ? 'deleted' : 'live', x.n]),
@@ -119,6 +144,58 @@ export async function snapshot(q) {
       sha256: sha256(rows.map((x) => JSON.stringify(x)).join('\n')),
     },
   };
+}
+
+/**
+ * Stops M6.2b before any write when the DB is not the expected M5 end state: 24 posts (15 existing, 9 soft-deleted
+ * test posts), 30 operation rows, nothing waiting, and the existing posts' fingerprint equal to the last reference.
+ */
+export function baselineGuard(snap, reference, r, expect = M62B_BASELINE) {
+  const open = snap.operations
+    .filter((o) =>
+      ['PENDING_APPROVAL', 'APPROVED', 'RUNNING'].includes(o.status),
+    )
+    .reduce((n, o) => n + o.n, 0);
+  const total = snap.operations.reduce((n, o) => n + o.n, 0);
+  r.check(
+    'posts: 24 in total',
+    snap.posts.total === expect.postsTotal,
+    `${snap.posts.total}`,
+  );
+  r.check(
+    'posts: 14 active',
+    snap.posts.active === expect.postsActive,
+    `${snap.posts.active}`,
+  );
+  r.check(
+    'posts: 10 soft-deleted (1 earlier + 9 M5 test posts)',
+    snap.posts.deleted === expect.postsDeleted,
+    `${snap.posts.deleted}`,
+  );
+  r.check(
+    'posts: 15 existing (not M5) and 9 M5 test posts, all test posts soft-deleted',
+    snap.existing.count === expect.existingPosts &&
+      (snap.m5Posts.deleted ?? 0) === expect.m5TestPosts,
+    `existing=${snap.existing.count} m5=${snap.m5Posts.deleted ?? 0}`,
+  );
+  r.check(
+    'no live M5 test post',
+    !snap.m5Posts.live,
+    `live=${snap.m5Posts.live ?? 0}`,
+  );
+  r.check(
+    'AgentOperation: 30 rows in total',
+    total === expect.operationsTotal,
+    `${total}`,
+  );
+  r.check('nothing waiting, approved or running', open === 0, `${open}`);
+  r.check(
+    'the existing posts match the last reference snapshot (count and fingerprint)',
+    !!reference &&
+      reference.existing.count === snap.existing.count &&
+      reference.existing.sha256 === snap.existing.sha256,
+    reference ? `${snap.existing.count}` : 'no reference snapshot found',
+  );
 }
 
 export function compareSnapshots(a, b, r) {
@@ -135,6 +212,13 @@ export function compareSnapshots(a, b, r) {
     other(a) === other(b),
     `${other(a)} → ${other(b)}`,
   );
+  if (a.history && b.history)
+    r.check(
+      'earlier AgentOperation history unchanged (rows and fingerprint)',
+      a.history.count === b.history.count &&
+        a.history.sha256 === b.history.sha256,
+      `${a.history.count} → ${b.history.count}`,
+    );
   r.check(
     'no live M5 test post left',
     !b.m5Posts.live,
@@ -157,7 +241,10 @@ export async function runReport(q, runId, r) {
        payload->>'v' v, payload->'meta'->>'actor' actor,
        jsonb_path_exists(payload, '$.request.translations.*.markdown ? (@.type() == "string")') raw_md,
        "approvalNonceHash" is not null has_nonce,
-       extract(epoch from ("expiresAt" - "createdAt"))::int ttl, "errorCode" err
+       extract(epoch from ("expiresAt" - "createdAt"))::int ttl, "errorCode" err,
+       payload->'meta'->>'dupKey' dupkey, payload->'meta'->>'approvalReason' reason,
+       jsonb_array_length(coalesce(payload->'meta'->'duplicateOf','[]'::jsonb)) dof,
+       coalesce((select array_agg(k order by k) from jsonb_object_keys(payload->'meta') k), '{}') meta_keys
      from "AgentOperation" where "requestId" like $1`,
     [`${runId}-%`],
   );
@@ -189,10 +276,40 @@ export async function runReport(q, runId, r) {
     rows.filter((x) => x.ra).every((x) => x.has_nonce),
   );
   r.check(
-    'STALE rows say target_changed',
+    'STALE rows say target_changed or duplicate_changed',
     rows
       .filter((x) => x.status === 'STALE')
-      .every((x) => x.err === 'target_changed'),
+      .every((x) => ['target_changed', 'duplicate_changed'].includes(x.err)),
+  );
+  r.check(
+    'new-post rows carry a 64-hex content key; no other row has one',
+    rows.every((x) =>
+      x.action === 'CREATE'
+        ? /^[0-9a-f]{64}$/.test(x.dupkey ?? '')
+        : x.dupkey === null || x.dupkey === undefined,
+    ),
+  );
+  r.check(
+    'the stored meta holds only actor, reason, content key and earlier work IDs (no text)',
+    rows.every((x) =>
+      (x.meta_keys ?? []).every((k) =>
+        ['actor', 'approvalReason', 'dupKey', 'duplicateOf'].includes(k),
+      ),
+    ),
+  );
+  r.check(
+    'duplicate_create rows name the earlier work',
+    rows
+      .filter((x) => x.reason === 'duplicate_create')
+      .every((x) => x.dof >= 1),
+  );
+  r.check(
+    'FAILED rows carry a known error code',
+    rows
+      .filter((x) => x.status === 'FAILED')
+      .every((x) =>
+        ['post_rejected', 'post_conflict', 'internal'].includes(x.err),
+      ),
   );
   r.check(
     'nothing left running or approved-but-unrun',
@@ -425,6 +542,239 @@ export async function lockTest({
   }
 }
 
+/** Read-only: the SQL shapes M6.2 relies on, run on the real server (types, null parameter, 24-hour arithmetic). */
+export async function sqlCheck(q, r) {
+  const [cols] = await q(
+    `select
+       (select data_type from information_schema.columns where table_schema='public' and table_name='AgentOperation' and column_name='resourceId') op_resource,
+       (select data_type from information_schema.columns where table_schema='public' and table_name='Post' and column_name='id') post_id,
+       (select data_type from information_schema.columns where table_schema='public' and table_name='AgentOperation' and column_name='payload') payload`,
+  );
+  r.check(
+    'column types: operation resourceId text, post id uuid, payload jsonb',
+    cols.op_resource === 'text' &&
+      cols.post_id === 'uuid' &&
+      cols.payload === 'jsonb',
+    `${cols.op_resource}/${cols.post_id}/${cols.payload}`,
+  );
+  // 24 hours in the same arithmetic the duplicate lookup uses; the boundary instant itself is excluded
+  const [edge] = await q(
+    `select ('2026-12-17 09:00:00+00'::timestamptz > '2026-12-18 09:00:00+00'::timestamptz - make_interval(secs => $1::double precision / 1000)) at_edge,
+            ('2026-12-17 09:00:00.001+00'::timestamptz > '2026-12-18 09:00:00+00'::timestamptz - make_interval(secs => $1::double precision / 1000)) inside_edge`,
+    [24 * 60 * 60_000],
+  );
+  r.check(
+    '24-hour window: exactly 24h old is out, 1 ms younger is in',
+    edge.at_edge === false && edge.inside_edge === true,
+    `${edge.at_edge}/${edge.inside_edge}`,
+  );
+  const all = await q(`select count(*)::int n from "AgentOperation"`);
+  const statuses = [
+    'PENDING_APPROVAL',
+    'APPROVED',
+    'CANCELLED',
+    'EXPIRED',
+    'RUNNING',
+    'SUCCEEDED',
+    'FAILED',
+    'STALE',
+  ];
+  const filter = `select count(*)::int n from "AgentOperation" where "resourceType"='POST' and ($1::text[] is null or status::text = any($1::text[]))`;
+  const none = (await q(filter, [null]))[0].n;
+  let sum = 0;
+  for (const st of statuses) sum += (await q(filter, [[st]]))[0].n;
+  const every = (await q(filter, [statuses]))[0].n;
+  r.check(
+    'status filter SQL: null means all; one status at a time adds up',
+    none === all[0].n && sum === none && every === none,
+    `all=${none} sum=${sum}`,
+  );
+  const keyed = await q(
+    `select count(*)::int n from "AgentOperation" where payload->'meta'->>'actor' = $1::text and payload->'meta'->>'dupKey' = $2::text`,
+    ['agent:dev', 'f'.repeat(64)],
+  );
+  r.check('content key lookup runs and matches nothing', keyed[0].n === 0);
+  const joined = await q(
+    `select count(*)::int n from "AgentOperation" o where o."resourceType"='POST' and o.action='CREATE' and o.status='SUCCEEDED'
+       and exists (select 1 from "Post" p where p.id::text = o."resourceId" and p."deletedAt" is null)`,
+  );
+  r.check(
+    'operation → live post join runs',
+    Number.isInteger(joined[0].n),
+    `${joined[0].n}`,
+  );
+  const old = await q(
+    `select count(*)::int n from "AgentOperation" where payload->'meta'->>'dupKey' is null and "requestId" like 'm5-%'`,
+  );
+  r.check(
+    'earlier rows have no content key (never matched as duplicates)',
+    old[0].n >= 30,
+    `${old[0].n}`,
+  );
+}
+
+/**
+ * An approved work item whose caller lock cannot be taken (held here for longer than lock_timeout): it must end FAILED,
+ * create nothing, leave nothing running or approved, and report the same result when asked again.
+ */
+export async function approvalLockTest({
+  holder,
+  observer,
+  runId,
+  tokens,
+  base = BASE_URL,
+  fetchImpl = fetch,
+  sleep = (ms) => new Promise((x) => setTimeout(x, ms)),
+  now = Date.now,
+  r,
+}) {
+  if (!RUN_ID.test(runId)) throw new Stop('run', 'malformed run ID');
+  base = assertLoopback(base);
+  const requestId = `${runId}-lock-2`;
+  const marker = `[M5 ${runId}] lock2`;
+  const post = async (path, token, payload) => {
+    const res = await fetchImpl(base + path, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: payload,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    try {
+      return { status: res.status, json: JSON.parse(text) };
+    } catch {
+      return { status: res.status, json: null };
+    }
+  };
+  const one = async (sql, params) =>
+    (await observer.query(sql, params)).rows[0];
+  r.check(
+    'no earlier row for this request',
+    (
+      await one(
+        `select count(*)::int n from "AgentOperation" where "requestId"=$1`,
+        [requestId],
+      )
+    ).n === 0,
+  );
+  const created = await post(
+    '/api/agent/operations',
+    tokens.general,
+    JSON.stringify({
+      kind: 'post.save',
+      source: 'cli',
+      requestId,
+      requireApproval: true,
+      category: 'DEV_LOG',
+      translations: {
+        ko: { title: marker, summary: 'M5 smoke', markdown: 'lock test 2' },
+      },
+    }),
+  );
+  r.check(
+    'the card is created while the lock is free',
+    created.status === 202 && !!created.json?.operation?.id,
+    String(created.status),
+  );
+  if (created.status !== 202)
+    throw new Stop('lock2', 'could not create the card');
+  const id = created.json.operation.id;
+  const approve = JSON.stringify({
+    decision: 'approve',
+    nonce: created.json.approval.nonce,
+    contentHash: created.json.approval.contentHash,
+    approverId: tokens.approverId,
+  });
+  let first;
+  await holder.query('begin');
+  try {
+    await holder.query(
+      'select pg_advisory_xact_lock(hashtextextended($1, 0))',
+      [ACTOR_LOCK_KEY],
+    );
+    const start = now();
+    const pending = post(
+      `/api/agent/approvals/${id}`,
+      tokens.approval,
+      approve,
+    );
+    await sleep(1500);
+    const waiting = await one(
+      `select count(*)::int n from pg_locks where locktype='advisory' and not granted`,
+    );
+    r.check(
+      'the approval waits on the advisory lock',
+      waiting.n >= 1,
+      `waiting=${waiting.n}`,
+    );
+    first = await pending;
+    const took = now() - start;
+    r.check(
+      'it gives up after lock_timeout: approved but not executed (FAILED, internal)',
+      first.status === 200 &&
+        first.json?.approval?.status === 'APPROVED' &&
+        first.json?.execution?.status === 'FAILED' &&
+        first.json?.execution?.errorCode === 'internal',
+      `${first.status} ${first.json?.execution?.status ?? '-'} after ${Math.round(took / 100) / 10}s`,
+    );
+    r.check('about 5 seconds', took >= 4500 && took <= 12000);
+  } finally {
+    await holder.query('rollback');
+  }
+  const row = await one(
+    `select status::text status, "errorCode" err, "approvedAt" is not null approved from "AgentOperation" where id=$1::uuid`,
+    [id],
+  );
+  r.check(
+    'stored: FAILED with the approval recorded',
+    row.status === 'FAILED' && row.err === 'internal' && row.approved === true,
+    `${row.status}/${row.err}`,
+  );
+  r.check(
+    'no post was created',
+    (
+      await one(
+        `select count(*)::int n from "PostTranslation" where title like $1`,
+        [`${marker}%`],
+      )
+    ).n === 0,
+  );
+  r.check(
+    'nothing of this run is left running or approved',
+    (
+      await one(
+        `select count(*)::int n from "AgentOperation" where "requestId" like $1 and status in ('APPROVED','RUNNING')`,
+        [`${runId}-%`],
+      )
+    ).n === 0,
+  );
+  const again = await post(
+    `/api/agent/approvals/${id}`,
+    tokens.approval,
+    approve,
+  );
+  r.check(
+    'asking again only reports the result',
+    again.status === 200 &&
+      again.json?.approval?.status === 'ALREADY_DECIDED' &&
+      again.json?.execution?.status === 'FAILED',
+    String(again.status),
+  );
+  r.check(
+    'still no post',
+    (
+      await one(
+        `select count(*)::int n from "PostTranslation" where title like $1`,
+        [`${marker}%`],
+      )
+    ).n === 0,
+  );
+}
+
 // ------------------------------------------------------------ CLI
 async function main(argv) {
   const [mode, a1, a2] = argv;
@@ -468,7 +818,9 @@ async function main(argv) {
       if (!/^[a-z0-9-]{1,30}$/.test(a1 ?? ''))
         throw new Stop('usage', 'snapshot <label>');
       await client.query('begin read only');
-      const snap = await snapshot(q);
+      const snap = await snapshot(q, {
+        excludeRun: a2 && RUN_ID.test(a2) ? a2 : null,
+      });
       await client.query('rollback');
       const dir = privateDir(path.join(stateDir, 'snapshots'));
       const file = path.join(
@@ -479,6 +831,43 @@ async function main(argv) {
       r.say(
         `INFO snapshot ${path.basename(file)}: posts ${JSON.stringify(snap.posts)} translations=${snap.translations} operations ${JSON.stringify(snap.operations)} m5Posts ${JSON.stringify(snap.m5Posts)} existing=${snap.existing.count} fp=${snap.existing.sha256}`,
       );
+    } else if (mode === 'baseline') {
+      await client.query('begin read only');
+      const snap = await snapshot(q);
+      await client.query('rollback');
+      const dir = path.join(stateDir, 'snapshots');
+      const refs = fs
+        .readdirSync(dir)
+        .filter((f) => /^after-.*\.json$/.test(f))
+        .sort();
+      const reference = refs.length
+        ? JSON.parse(
+            readPrivate(path.join(dir, refs[refs.length - 1]), 'snapshot'),
+          )
+        : null;
+      baselineGuard(snap, reference, r);
+      r.say(
+        r.fails.length
+          ? 'BASELINE_DIFFERS: stop here, nothing was written (report the differences)'
+          : 'BASELINE_OK',
+      );
+    } else if (mode === 'sql') {
+      await client.query('begin read only');
+      await sqlCheck(q, r);
+      await client.query('rollback');
+    } else if (mode === 'lock-test2') {
+      const observer = await connect('observer');
+      try {
+        await approvalLockTest({
+          holder: client,
+          observer,
+          runId: a1 ?? '',
+          tokens: readTokens(stateDir),
+          r,
+        });
+      } finally {
+        await observer.end();
+      }
     } else if (mode === 'compare') {
       const read = (f) =>
         JSON.parse(
@@ -514,7 +903,7 @@ async function main(argv) {
     } else
       throw new Stop(
         'usage',
-        'mode: identity | snapshot | compare | run | constraints | lock-test',
+        'mode: identity | snapshot | compare | run | constraints | lock-test | baseline | sql | lock-test2',
       );
   } finally {
     await client.end();

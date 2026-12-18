@@ -718,3 +718,34 @@ test('store SQL: list filters by status in the query, secrets are not selected d
   assert.match(calls[0].sql, /status::text = ANY\(\$3::text\[\]\)/);
   assert.deepEqual(calls[0].values, [null, 20, ['PENDING_APPROVAL']]);
 });
+
+test('store SQL (M6.2): the reissue UPDATE needs the current nonce hash and only touches the nonce hash', async () => {
+  const calls = [];
+  const client = {
+    query: async (sql, values = []) => {
+      calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), values });
+      return { rows: [] };
+    },
+  };
+  const store = load('src/server/services/agent-operation-store.ts', {
+    '@/server/services/agent-operations': svc,
+  });
+  await store
+    .pgTx(client)
+    .reissueNonce(
+      '00000000-0000-4000-8000-000000000001',
+      'c'.repeat(64),
+      'n'.repeat(64),
+    );
+  const { sql, values } = calls[0];
+  assert.match(
+    sql,
+    /status='PENDING_APPROVAL'.*"expiresAt" > now\(\) AND "approvalNonceHash"=\$3 RETURNING/,
+  );
+  assert.match(sql, /SET "approvalNonceHash"=\$2,"updatedAt"=now\(\)/);
+  assert.deepEqual(values, [
+    '00000000-0000-4000-8000-000000000001',
+    'n'.repeat(64), // new
+    'c'.repeat(64), // current
+  ]);
+});

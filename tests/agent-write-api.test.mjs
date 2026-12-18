@@ -533,3 +533,38 @@ test('history route (M6.2): status filter, same read token, no secrets in any re
   assert.equal(text.includes(approval.nonce), false);
   assert.equal(text.includes(approval.contentHash), false);
 });
+
+test('reissue route (M6.2): the general token and a missing nonce change nothing; only the current nonce works', async () => {
+  const { store, ops, reissue } = app();
+  const post = store.addPost({ isVisible: true });
+  const res = await ops.POST(
+    call(AGENT, {
+      source: 'telegram',
+      requestId: 'tg-reissue-0002',
+      kind: 'post.delete',
+      targets: [{ postId: post.id, baseVersion: 1 }],
+    }),
+  );
+  const { operation, approval } = await res.json();
+  const path = `/api/agent/approvals/${operation.id}/reissue`;
+  const hashBefore = store.ops.get(operation.id).approvalNonceHash;
+  const send = (token, body) =>
+    reissue.POST(call(token, body, { path }), params(operation.id));
+  assert.equal(
+    (await send(AGENT, { approverId: APPROVER, nonce: approval.nonce })).status,
+    401,
+  );
+  assert.equal((await send(APPROVAL, { approverId: APPROVER })).status, 400);
+  assert.equal(
+    (await send(APPROVAL, { approverId: APPROVER, nonce: 'z'.repeat(43) }))
+      .status,
+    403,
+  );
+  assert.equal(store.ops.get(operation.id).approvalNonceHash, hashBefore);
+  assert.equal(
+    (await send(APPROVAL, { approverId: APPROVER, nonce: approval.nonce }))
+      .status,
+    200,
+  );
+  assert.notEqual(store.ops.get(operation.id).approvalNonceHash, hashBefore);
+});

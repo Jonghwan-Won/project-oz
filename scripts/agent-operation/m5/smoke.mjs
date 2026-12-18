@@ -3,6 +3,7 @@
 //   node scripts/agent-operation/m5/smoke.mjs new                       → prints a run ID
 //   node scripts/agent-operation/m5/smoke.mjs <stage> --run <runId>     → one stage
 //   stages: regress | private | approval | expiry | concurrency | restore | long | cleanup | status
+//   M6.2b stages: contract | nonce | race | dup | dupexpiry (see README, "M6.2b")
 //   options: --category DEV_LOG --move-category TECH (must exist in the dev DB)
 //
 // Rules
@@ -45,9 +46,56 @@ export const STAGES = [
   'concurrency',
   'restore',
   'long',
+  'contract',
+  'nonce',
+  'race',
+  'dup',
+  'dupexpiry',
   'cleanup',
   'status',
 ];
+/** Fields an operation view may have (operationView in agent-operations.ts). Nothing else may appear. */
+const VIEW_KEYS = [
+  'id',
+  'source',
+  'requestId',
+  'resourceType',
+  'resourceId',
+  'action',
+  'status',
+  'requiresApproval',
+  'summary',
+  'approvalReason',
+  'baseVersion',
+  'resultVersion',
+  'errorCode',
+  'createdAt',
+  'expiresAt',
+  'approvedAt',
+  'closedAt',
+  'finishedAt',
+];
+const STATUSES = [
+  'PENDING_APPROVAL',
+  'APPROVED',
+  'CANCELLED',
+  'EXPIRED',
+  'RUNNING',
+  'SUCCEEDED',
+  'FAILED',
+  'STALE',
+];
+const ZERO_ID = '00000000-0000-4000-8000-000000000000';
+/** Every key name used anywhere in a JSON value. */
+const keysOf = (value, out = new Set()) => {
+  if (Array.isArray(value)) for (const v of value) keysOf(v, out);
+  else if (value && typeof value === 'object')
+    for (const [k, v] of Object.entries(value)) {
+      out.add(k);
+      keysOf(v, out);
+    }
+  return out;
+};
 
 export class CheckFailed extends Error {}
 export class Wait extends Error {
@@ -67,7 +115,7 @@ export function createRunState(stateDir, runId, now = new Date()) {
   const dir = privateDir(path.join(privateDir(stateDir), 'runs'));
   writeNew(
     path.join(dir, `${runId}.json`),
-    `${JSON.stringify({ runId, createdAt: now.toISOString(), posts: {}, ops: {}, expiry: null }, null, 2)}\n`,
+    `${JSON.stringify({ runId, createdAt: now.toISOString(), posts: {}, ops: {}, expiry: null, dupExpiry: null }, null, 2)}\n`,
   );
 }
 
@@ -83,6 +131,8 @@ export function createSmoke({
   say = (s) => console.log(s),
   category = 'DEV_LOG',
   moveCategory = 'TECH',
+  /** Operation rows from before this run that must be readable (the M5 baseline has 30). */
+  expectEarlier = 30,
 } = {}) {
   if (!RUN_ID.test(runId ?? ''))
     throw new Stop('run', 'missing or malformed --run <runId>');
@@ -246,6 +296,21 @@ export function createSmoke({
   };
   const getOp = async (id) =>
     (await call('GET', `/api/agent/operations/${id}`)).json?.operation;
+  /** A post made by an approved create belongs to this run too (cleanup finds it through the state file). */
+  function adopt(res) {
+    const op = res.json?.operation;
+    if (
+      op?.action === 'CREATE' &&
+      op.status === 'SUCCEEDED' &&
+      UUID.test(op.resourceId ?? '')
+    ) {
+      state.posts[op.resourceId] = { step: 'approved' };
+      save();
+    }
+    return res;
+  }
+  const decideAdopt = async (res, decision, over) =>
+    adopt(await decide(res, decision, over));
   const searchCount = async (label) =>
     (
       await call(
@@ -1066,12 +1131,638 @@ export function createSmoke({
       check('L4 left nothing', 0, await searchCount('L4'));
     },
 
+    // ------------------------------------------------------------ M6.2b
+    /** Contract of the M6.2 API against the real server and DB: auth, bodies, status filter, old history, no secrets. */
+    async contract() {
+      const shape = (o) => Object.keys(o).every((k) => VIEW_KEYS.includes(k));
+      const list = await call('GET', '/api/agent/operations?limit=100');
+      check('history', 200, list.status);
+      const all = list.json?.operations ?? [];
+      const earlier = all.filter((o) => !o.requestId?.startsWith(`${runId}-`));
+      check(
+        `earlier history is read (at least ${expectEarlier} rows)`,
+        true,
+        earlier.length >= expectEarlier,
+      );
+      check(
+        'rows have only the public fields',
+        true,
+        all.length >= expectEarlier && all.every(shape),
+      );
+      for (const o of earlier.slice(0, 3)) {
+        const g = await call('GET', `/api/agent/operations/${o.id}`);
+        check(
+          `earlier row by ID ${o.id.slice(0, 8)}`,
+          [200, true],
+          [g.status, !!g.json?.operation && shape(g.json.operation)],
+        );
+      }
+      // status filter: every status, the counts must add up to the unfiltered list
+      let sum = 0;
+      const seen = new Set(keysOf(list.json));
+      for (const st of STATUSES) {
+        const r = await call(
+          'GET',
+          `/api/agent/operations?status=${st}&limit=100`,
+        );
+        const rows = r.json?.operations ?? [];
+        check(
+          `filter ${st}`,
+          [200, true],
+          [r.status, rows.every((o) => o.status === st)],
+        );
+        sum += rows.length;
+        for (const k of keysOf(r.json)) seen.add(k);
+      }
+      if (all.length < 100)
+        check(
+          'per-status counts add up to the unfiltered list',
+          all.length,
+          sum,
+        );
+      const multi = await call(
+        'GET',
+        '/api/agent/operations?status=SUCCEEDED,FAILED,STALE&limit=100',
+      );
+      check(
+        'several statuses at once',
+        [200, true],
+        [
+          multi.status,
+          (multi.json?.operations ?? []).every((o) =>
+            ['SUCCEEDED', 'FAILED', 'STALE'].includes(o.status),
+          ),
+        ],
+      );
+      const two = await call(
+        'GET',
+        '/api/agent/operations?status=SUCCEEDED&limit=2',
+      );
+      check(
+        'limit applies with a filter',
+        [200, true],
+        [two.status, (two.json?.operations ?? []).length <= 2],
+      );
+      for (const bad of [
+        'status=bogus',
+        'status=',
+        'status=pending_approval',
+        'status=PENDING_APPROVAL,PENDING_APPROVAL',
+        'status=PENDING_APPROVAL,bogus',
+        'status=SUCCEEDED&status=FAILED',
+        'state=SUCCEEDED',
+      ])
+        check(
+          `invalid filter ${bad}`,
+          '400:invalid_query',
+          outcome(await call('GET', `/api/agent/operations?${bad}`)),
+        );
+      check(
+        'the approval token cannot read the history',
+        401,
+        (
+          await call('GET', '/api/agent/operations?status=PENDING_APPROVAL', {
+            auth: 'approval',
+          })
+        ).status,
+      );
+      check(
+        'no secret field in any response',
+        [],
+        [...seen].filter((k) => /nonce|hash|payload|token|secret/i.test(k)),
+      );
+      // authentication and bodies of the approval routes (nothing is created or changed)
+      const approver = tokens.approverId;
+      const post = (p, over) =>
+        call('POST', `/api/agent/approvals/${ZERO_ID}${p}`, over);
+      check(
+        'the general token cannot reissue',
+        401,
+        (
+          await post('/reissue', {
+            body: { approverId: approver, nonce: 'z'.repeat(43) },
+          })
+        ).status,
+      );
+      check(
+        'the general token cannot cancel',
+        401,
+        (await post('', { body: { decision: 'cancel', approverId: approver } }))
+          .status,
+      );
+      check(
+        'reissue without a nonce',
+        '400:invalid_request',
+        outcome(
+          await post('/reissue', {
+            auth: 'approval',
+            body: { approverId: approver },
+          }),
+        ),
+      );
+      check(
+        'a content hash is not a nonce',
+        400,
+        (
+          await post('/reissue', {
+            auth: 'approval',
+            body: { approverId: approver, contentHash: 'a'.repeat(64) },
+          })
+        ).status,
+      );
+      check(
+        'reissue of an unknown operation',
+        '404:not_found',
+        outcome(
+          await post('/reissue', {
+            auth: 'approval',
+            body: { approverId: approver, nonce: 'z'.repeat(43) },
+          }),
+        ),
+      );
+      check(
+        'approve without a nonce',
+        400,
+        (
+          await post('', {
+            auth: 'approval',
+            body: { decision: 'approve', approverId: approver },
+          })
+        ).status,
+      );
+      check(
+        'cancel with a malformed nonce',
+        400,
+        (
+          await post('', {
+            auth: 'approval',
+            body: { decision: 'cancel', approverId: approver, nonce: 'x' },
+          })
+        ).status,
+      );
+      check(
+        'cancel of an unknown operation (no nonce needed)',
+        '404:not_found',
+        outcome(
+          await post('', {
+            auth: 'approval',
+            body: { decision: 'cancel', approverId: approver },
+          }),
+        ),
+      );
+      const flag = await submit(
+        { ...createBody('V1', 'contract'), allowDuplicate: true },
+        'contract',
+      );
+      check('there is no allowDuplicate switch', 400, flag.status);
+      check('and nothing was created', 0, await searchCount('V1'));
+    },
+
+    /** Nonce lifecycle on the real DB: right, wrong, missing and old values; nonce-less cancel. Needs no window budget. */
+    async nonce() {
+      const n1 = await create('N1', 'nonce', { requireApproval: true });
+      check('N1 waits for approval', 'approve:requested', outcome(n1));
+      const id1 = n1.json.operation.id;
+      const first = n1.json.approval;
+      check(
+        'reissue without a nonce',
+        '400:invalid_request',
+        outcome(await reissue(id1)),
+      );
+      check(
+        'reissue with a wrong nonce',
+        '403:approval_mismatch',
+        outcome(await reissue(id1, 'z'.repeat(43))),
+      );
+      const re = await reissue(id1, first.nonce);
+      check(
+        'reissue with the current nonce',
+        [200, true, true, true],
+        [
+          re.status,
+          re.json?.approval?.nonce !== first.nonce,
+          re.json?.approval?.contentHash === first.contentHash,
+          re.json?.approval?.expiresAt === first.expiresAt,
+        ],
+      );
+      check(
+        'the old nonce cannot approve',
+        '403:approval_mismatch',
+        outcome(await decide(n1, 'approve')),
+      );
+      check('nothing was created', 0, await searchCount('N1'));
+      check(
+        'reissue again within 30s',
+        '429:reissue_too_soon',
+        outcome(await reissue(id1, re.json.approval.nonce)),
+      );
+      await sleep(31_000);
+      check(
+        'the old nonce cannot reissue (after the 30s spacing)',
+        '403:approval_mismatch',
+        outcome(await reissue(id1, first.nonce)),
+      );
+      const cancelled = await cancelById(id1);
+      check(
+        'cancel without a nonce',
+        [200, 'CANCELLED'],
+        [cancelled.status, cancelled.json?.approval?.status],
+      );
+      const late = await decide(
+        { json: { operation: n1.json.operation, approval: re.json.approval } },
+        'approve',
+      );
+      check(
+        'approve after cancel does nothing',
+        [200, 'ALREADY_DECIDED', 'CANCELLED'],
+        [
+          late.status,
+          late.json?.approval?.status,
+          late.json?.execution?.status,
+        ],
+      );
+      check(
+        'reissue after cancel',
+        '409:already_decided',
+        outcome(await reissue(id1, re.json.approval.nonce)),
+      );
+      check('still nothing created', 0, await searchCount('N1'));
+
+      const n2 = await create('N2', 'nonce', { requireApproval: true });
+      const ok = await decideAdopt(n2, 'approve');
+      check(
+        'the right values approve and run',
+        ['APPROVED', 'SUCCEEDED'],
+        [ok.json?.approval?.status, ok.json?.execution?.status],
+      );
+      check('one N2 post', 1, await searchCount('N2'));
+      const after = await cancelById(n2.json.operation.id);
+      check(
+        'cancel of finished work changes nothing',
+        [200, 'ALREADY_DECIDED', 'SUCCEEDED'],
+        [
+          after.status,
+          after.json?.approval?.status,
+          after.json?.execution?.status,
+        ],
+      );
+      check('N2 post still there', 1, await searchCount('N2'));
+    },
+
+    /** Races on the real DB (two requests at once): one consistent winner, no deadlock, no 5xx. Needs no window budget. */
+    async race() {
+      const consistent = async (label, res, wonCreate) =>
+        check(
+          `${label}: post count matches the final state`,
+          true,
+          (await searchCount(label)) === (wonCreate ? 1 : 0),
+        );
+      for (const trial of [1, 2]) {
+        // approve and reissue at the same time
+        const a = await create(`R${trial}A`, 'race', { requireApproval: true });
+        const [ap, rs] = await both(
+          () => decide(a, 'approve'),
+          () => reissue(a.json.operation.id, a.json.approval.nonce),
+        );
+        adopt(ap);
+        const approved =
+          ap.status === 200 && ap.json?.execution?.status === 'SUCCEEDED';
+        check(
+          `approve/reissue ${trial}: one consistent winner`,
+          true,
+          approved ? rs.status === 409 : rs.status === 200 && ap.status === 403,
+        );
+        await consistent(`R${trial}A`, a, approved);
+        if (!approved) await cancelById(a.json.operation.id);
+
+        // approve and cancel at the same time
+        const b = await create(`R${trial}B`, 'race', { requireApproval: true });
+        const [ab, cb] = await both(
+          () => decide(b, 'approve'),
+          () => cancelById(b.json.operation.id),
+        );
+        adopt(ab);
+        const final = (await getOp(b.json.operation.id))?.status;
+        const ranB = final === 'SUCCEEDED';
+        check(
+          `approve/cancel ${trial}: one consistent winner`,
+          true,
+          ranB
+            ? ab.status === 200 &&
+                ab.json?.execution?.status === 'SUCCEEDED' &&
+                cb.json?.approval?.status !== 'CANCELLED'
+            : final === 'CANCELLED' &&
+                cb.status === 200 &&
+                cb.json?.approval?.status === 'CANCELLED',
+        );
+        await consistent(`R${trial}B`, b, ranB);
+        emit(
+          `INFO race: approve/cancel ${trial} winner=${ranB ? 'approve' : 'cancel'}`,
+        );
+      }
+      // reissue and cancel at the same time: it always ends cancelled
+      const c = await create('R3C', 'race', { requireApproval: true });
+      const [rc, cc] = await both(
+        () => reissue(c.json.operation.id, c.json.approval.nonce),
+        () => cancelById(c.json.operation.id),
+      );
+      check(
+        'reissue/cancel: always ends cancelled',
+        [true, 'CANCELLED'],
+        [
+          [200, 409].includes(rc.status) && cc.status === 200,
+          (await getOp(c.json.operation.id))?.status,
+        ],
+      );
+      // approving (takes the caller lock) and submitting (takes it first) at the same time: no deadlock, no 5xx
+      for (const trial of [1, 2]) {
+        const p = await create(`R4P${trial}`, 'race', {
+          requireApproval: true,
+        });
+        const [ap, sub] = await both(
+          () => decide(p, 'approve'),
+          () => create(`R4Q${trial}`, 'race', { requireApproval: true }),
+        );
+        adopt(ap);
+        check(
+          `approve while another request is submitted ${trial}`,
+          ['SUCCEEDED', 'approve:requested'],
+          [ap.json?.execution?.status, outcome(sub)],
+        );
+        if (sub.status === 202) await cancelById(sub.json.operation.id);
+      }
+      // two approvals at once: both take the caller lock one after the other
+      const x = await create('R5X', 'race', { requireApproval: true });
+      const y = await create('R5Y', 'race', { requireApproval: true });
+      const [ax, ay] = await both(
+        () => decide(x, 'approve'),
+        () => decide(y, 'approve'),
+      );
+      adopt(ax);
+      adopt(ay);
+      check(
+        'two approvals at once',
+        ['SUCCEEDED', 'SUCCEEDED'],
+        [ax.json?.execution?.status, ay.json?.execution?.status],
+      );
+      check(
+        'one post each',
+        [1, 1],
+        [await searchCount('R5X'), await searchCount('R5Y')],
+      );
+    },
+
+    /** Duplicate creation on the real DB. Uses the whole 10-minute window (three runs without approval), so it needs it empty. */
+    async dup() {
+      await needBudget(MAX_TARGETS, { exact: true });
+      const d1 = createBody('D1', 'dup');
+      const r1 = await submit(d1, 'dup');
+      check('D1 first creation', 'run', outcome(r1));
+      const op1 = r1.json.operation;
+      const again = await submit(structuredClone(d1), 'dup');
+      check(
+        'same request ID is replayed',
+        [200, true, op1.id],
+        [again.status, again.json?.replayed, again.json?.operation?.id],
+      );
+      const dup = await create('D1', 'dup');
+      check(
+        'same content, new request ID',
+        'approve:duplicate_create',
+        outcome(dup),
+      );
+      const named = dup.json?.duplicates ?? [];
+      check(
+        'the earlier work is named (ID, status, post, time only)',
+        [1, op1.id, 'SUCCEEDED', op1.resourceId, true],
+        [
+          named.length,
+          named[0]?.operationId,
+          named[0]?.status,
+          named[0]?.postId,
+          Object.keys(named[0] ?? {})
+            .sort()
+            .join() === 'createdAt,operationId,postId,status',
+        ],
+      );
+      check('no second post yet', 1, await searchCount('D1'));
+      // the existing post is edited while the card waits: the card already named it, so approval runs
+      const post1 = await getPost(op1.resourceId);
+      const edit = await submit(
+        {
+          kind: 'post.save',
+          postId: op1.resourceId,
+          baseVersion: post1.post.version,
+          translations: { ko: { markdown: 'D1 수정됨' } },
+        },
+        'dup',
+      );
+      check('same target edited meanwhile', 'run', outcome(edit));
+      const okB = await decideAdopt(dup, 'approve');
+      check(
+        'approval runs although the named post changed',
+        ['APPROVED', 'SUCCEEDED'],
+        [okB.json?.approval?.status, okB.json?.execution?.status],
+      );
+      check('two D1 posts', 2, await searchCount('D1'));
+      // a third card names both; the first post is deleted while it waits
+      const dup3 = await create('D1', 'dup');
+      check(
+        'third card names both earlier works',
+        ['approve:duplicate_create', 2],
+        [outcome(dup3), (dup3.json?.duplicates ?? []).length],
+      );
+      const cur = await getPost(op1.resourceId);
+      const del = await submit(
+        {
+          kind: 'post.delete',
+          targets: [{ postId: op1.resourceId, baseVersion: cur.post.version }],
+        },
+        'dup',
+      );
+      check('delete the first post (approval)', 'approve:policy', outcome(del));
+      check(
+        'deleted',
+        'SUCCEEDED',
+        (await decide(del, 'approve')).json?.execution?.status,
+      );
+      const ok3 = await decideAdopt(dup3, 'approve');
+      check(
+        'approval runs although a named post was deleted',
+        ['APPROVED', 'SUCCEEDED'],
+        [ok3.json?.approval?.status, ok3.json?.execution?.status],
+      );
+      // the deleted post no longer counts as a duplicate source
+      const dup4 = await create('D1', 'dup');
+      const named4 = (dup4.json?.duplicates ?? []).map((d) => d.operationId);
+      check(
+        'a deleted post is not named any more',
+        ['approve:duplicate_create', 2, false],
+        [outcome(dup4), named4.length, named4.includes(op1.id)],
+      );
+      check(
+        'cancel that card without a nonce',
+        'CANCELLED',
+        (await cancelById(dup4.json.operation.id)).json?.approval?.status,
+      );
+      // another language set is not a duplicate (second target of the window)
+      const lang = await submit(
+        createBody('D1', 'dup', {
+          translations: {
+            ko: {
+              title: title('D1'),
+              summary: 'M5 smoke',
+              markdown: 'D1 본문',
+            },
+            en: { title: title('D1 en'), markdown: 'D1 body' },
+          },
+        }),
+        'dup',
+      );
+      check('extra language: not a duplicate', 'run', outcome(lang));
+      // the same new content twice at the same moment (third target)
+      const [x, y] = await both(
+        () => create('D2', 'dup'),
+        () => create('D2', 'dup'),
+      );
+      check(
+        'parallel identical creations',
+        ['approve:duplicate_create', 'run'],
+        [outcome(x), outcome(y)].sort(),
+      );
+      check('one D2 post', 1, await searchCount('D2'));
+      const waiting = [x, y].find((r) => r.status === 202);
+      check(
+        'cancel the waiting copy',
+        'CANCELLED',
+        (await cancelById(waiting.json.operation.id)).json?.approval?.status,
+      );
+      // the 10-minute window still works next to the duplicate rule
+      const d3 = await create('D3', 'dup');
+      check('fourth new target', 'approve:window_limit', outcome(d3));
+      check(
+        'cancel it',
+        'CANCELLED',
+        (await cancelById(d3.json.operation.id)).json?.approval?.status,
+      );
+      check('no D3 post', 0, await searchCount('D3'));
+
+      // a card that waits while an equal one is approved first: STALE(duplicate_changed), then no endless loop
+      const a = await create('S1', 'dup', { requireApproval: true });
+      check('S1 first card', 'approve:requested', outcome(a));
+      check('it names nothing', undefined, a.json?.duplicates);
+      const b = await create('S1', 'dup');
+      check(
+        'S1 equal card names the waiting one',
+        [
+          'approve:duplicate_create',
+          a.json.operation.id,
+          'PENDING_APPROVAL',
+          null,
+        ],
+        [
+          outcome(b),
+          b.json?.duplicates?.[0]?.operationId,
+          b.json?.duplicates?.[0]?.status,
+          b.json?.duplicates?.[0]?.postId,
+        ],
+      );
+      const okS = await decideAdopt(b, 'approve');
+      check(
+        'second card approved first',
+        'SUCCEEDED',
+        okS.json?.execution?.status,
+      );
+      const stale = await decide(a, 'approve');
+      check(
+        'first card now stops before running',
+        ['STALE', 'duplicate_changed'],
+        [stale.json?.execution?.status, stale.json?.execution?.errorCode],
+      );
+      check('still one S1 post', 1, await searchCount('S1'));
+      const a2 = await create('S1', 'dup', { requireApproval: true });
+      check(
+        'asking again names the post that exists now',
+        ['approve:requested', b.json.operation.id, 'SUCCEEDED'],
+        [
+          outcome(a2),
+          a2.json?.duplicates?.[0]?.operationId,
+          a2.json?.duplicates?.[0]?.status,
+        ],
+      );
+      const okA2 = await decideAdopt(a2, 'approve');
+      check(
+        'the new card runs (no endless loop)',
+        'SUCCEEDED',
+        okA2.json?.execution?.status,
+      );
+      check('two S1 posts', 2, await searchCount('S1'));
+
+      // a pending card counts as long as it is alive; this one is left to expire (dupexpiry)
+      const x1 = await create('X1', 'dup', { requireApproval: true });
+      check('X1 card', 'approve:requested', outcome(x1));
+      const same = await create('X1', 'dup');
+      check(
+        'an equal request meets the waiting card',
+        ['approve:duplicate_create', 'PENDING_APPROVAL'],
+        [outcome(same), same.json?.duplicates?.[0]?.status],
+      );
+      check(
+        'cancel the equal request',
+        'CANCELLED',
+        (await cancelById(same.json.operation.id)).json?.approval?.status,
+      );
+      state.dupExpiry = {
+        opId: x1.json.operation.id,
+        expiresAt: x1.json.approval.expiresAt,
+      };
+      save();
+      emit(
+        `INFO dup: run the dupexpiry stage after ${x1.json.approval.expiresAt}`,
+      );
+    },
+
+    /** After the 15 minutes: an expired card is not a duplicate source any more. */
+    async dupexpiry() {
+      if (!state.dupExpiry)
+        throw new Stop('dupexpiry', 'run the dup stage first');
+      const due = Date.parse(state.dupExpiry.expiresAt) - now();
+      if (due > -5000)
+        throw new Wait(
+          Math.ceil((due + 5000) / 1000),
+          'the waiting X1 card has not expired yet',
+        );
+      check(
+        'the X1 card expired',
+        'EXPIRED',
+        (await getOp(state.dupExpiry.opId))?.status,
+      );
+      check(
+        'cancel after expiry',
+        '410:expired',
+        outcome(await cancelById(state.dupExpiry.opId)),
+      );
+      await needBudget(1);
+      const again = await create('X1', 'dupexpiry');
+      check(
+        'equal content after expiry is not a duplicate',
+        ['run', undefined],
+        [outcome(again), again.json?.duplicates],
+      );
+      check('one X1 post', 1, await searchCount('X1'));
+    },
+
     async cleanup() {
       // find this run's posts again (state + run marker) and its unfinished work (request ID prefix)
       for (const id of await markedPosts())
         state.posts[id] ??= { step: 'found' };
       save();
-      const hist = await call('GET', '/api/agent/operations?limit=100');
+      const hist = await call(
+        'GET',
+        '/api/agent/operations?status=PENDING_APPROVAL&limit=100',
+      );
+      if (hist.status !== 200)
+        throw new Stop('history', `status filter unavailable (${hist.status})`);
       const pending = (hist.json?.operations ?? []).filter(
         (o) =>
           o.requestId?.startsWith(`${runId}-`) &&
@@ -1117,14 +1808,15 @@ export function createSmoke({
         if ((await getPost(id)).status !== 404) left++;
       check('no test post left', 0, left);
       check('nothing found by the run marker', 0, (await markedPosts()).length);
-      const after = await call('GET', '/api/agent/operations?limit=100');
+      const after = await call(
+        'GET',
+        '/api/agent/operations?status=PENDING_APPROVAL,APPROVED&limit=100',
+      );
       check(
         'no pending work of this run',
         0,
-        (after.json?.operations ?? []).filter(
-          (o) =>
-            o.requestId?.startsWith(`${runId}-`) &&
-            ['PENDING_APPROVAL', 'APPROVED'].includes(o.status),
+        (after.json?.operations ?? []).filter((o) =>
+          o.requestId?.startsWith(`${runId}-`),
         ).length,
       );
     },

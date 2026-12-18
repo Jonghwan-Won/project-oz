@@ -35,11 +35,16 @@ import {
   newRunId,
 } from '../scripts/agent-operation/m5/smoke.mjs';
 import {
+  M62B_BASELINE,
+  approvalLockTest,
+  baselineGuard,
   compareSnapshots,
   constraints,
   identity,
   lockTest,
   reporter,
+  runReport,
+  sqlCheck,
 } from '../scripts/agent-operation/m5/dbcheck.mjs';
 
 const sha = (v) => createHash('sha256').update(v).digest('hex');
@@ -823,6 +828,75 @@ test('smoke runner: every stage passes against the real routes, cleanup leaves n
   assert.ok(busiest <= 56, `busiest minute: ${busiest}`);
 });
 
+test('smoke runner (M6.2b): contract, nonce, race, dup and dupexpiry stages pass; leftovers are cleaned up', async (t) => {
+  const sb = smokeSandbox(t);
+  const { store, clock } = sb.server;
+  const user = store.addPost({ isVisible: true });
+  const userBefore = structuredClone(user);
+  const s = sb.smoke({ expectEarlier: 0 });
+  const runStage = async (name) => {
+    const code = await s.run(name);
+    assert.equal(
+      code,
+      0,
+      `${name}:\n${sb.out.filter((l) => /FAIL|RECOVERY|WAIT|STOP/.test(l)).join('\n')}`,
+    );
+  };
+  await runStage('regress');
+  await runStage('contract');
+  await runStage('nonce');
+  await runStage('race');
+  await runStage('dup');
+  assert.equal(await s.run('dupexpiry'), 3, 'the waiting card has not expired');
+  clock.t += 16 * 60_000;
+  await runStage('dupexpiry');
+  await runStage('cleanup');
+  assert.ok(s.results.every((r) => r.ok));
+  assert.ok(s.results.length > 100, `checks run: ${s.results.length}`);
+  const rows = [...store.ops.values()];
+  assert.ok(
+    rows.some(
+      (o) => o.status === 'STALE' && o.errorCode === 'duplicate_changed',
+    ),
+    'the stale-duplicate case ran',
+  );
+  assert.ok(rows.some((o) => o.status === 'EXPIRED'));
+  assert.ok(rows.some((o) => o.status === 'CANCELLED'));
+  assert.ok(
+    rows.every((o) => !['PENDING_APPROVAL', 'APPROVED'].includes(o.status)),
+    'nothing pending after cleanup',
+  );
+  for (const id of Object.keys(s.state.posts))
+    assert.equal(
+      store.posts.get(id).deleted,
+      true,
+      'soft deleted, not removed',
+    );
+  assert.ok(Object.keys(s.state.posts).length >= 8);
+  assert.deepEqual(store.posts.get(user.id), userBefore);
+  const text = sb.out.join('\n');
+  for (const secret of [
+    sb.tokens.general,
+    sb.tokens.approval,
+    sb.tokens.approverId,
+  ])
+    assert.equal(text.includes(secret), false, 'a secret reached the output');
+  assert.doesNotMatch(
+    text,
+    /[A-Za-z0-9_-]{43}/,
+    'no nonce-like value in output',
+  );
+  // approval routes only ever got the approval token; reads only the general one
+  assert.ok(
+    sb.server.requests
+      .filter((q) => q.path.includes('/approvals/'))
+      .every(
+        (q) =>
+          !q.general || q.path.includes('00000000-0000-4000-8000-000000000000'),
+      ),
+  );
+});
+
 test('smoke runner: refuses posts it did not create, before any request', async (t) => {
   const sb = smokeSandbox(t);
   const user = sb.server.store.addPost({ isVisible: false });
@@ -1131,5 +1205,394 @@ test('dbcheck: snapshot comparison flags changed user posts and leftover test po
       snap({ operations: [{ status: 'SUCCEEDED', n: 2, m5: false }] }),
     ).length,
     1,
+  );
+});
+
+// ------------------------------------------------------------ M6.2b dbcheck
+const goodSnap = (over = {}) => ({
+  posts: { total: 24, active: 14, deleted: 10, visible: 3 },
+  translations: 40,
+  operations: [
+    { status: 'SUCCEEDED', n: 20, m5: true },
+    { status: 'CANCELLED', n: 6, m5: true },
+    { status: 'STALE', n: 4, m5: true },
+  ],
+  m5Posts: { deleted: 9 },
+  existing: { count: 15, sha256: 'a'.repeat(64) },
+  history: { count: 30, sha256: 'b'.repeat(64) },
+  ...over,
+});
+const guard = (snap, reference) => {
+  const out = [];
+  const r = reporter((x) => out.push(x));
+  baselineGuard(snap, reference, r);
+  return { fails: r.fails, out };
+};
+
+test('dbcheck baseline: only the exact M5 end state passes; any difference stops before writes', () => {
+  assert.deepEqual(M62B_BASELINE, {
+    postsTotal: 24,
+    postsActive: 14,
+    postsDeleted: 10,
+    existingPosts: 15,
+    m5TestPosts: 9,
+    operationsTotal: 30,
+  });
+  const ref = goodSnap();
+  assert.deepEqual(guard(goodSnap(), ref).fails, []);
+  const op = (status, n) => ({ status, n, m5: true });
+  const cases = {
+    'an extra post': goodSnap({
+      posts: { total: 25, active: 15, deleted: 10 },
+    }),
+    'a missing post': goodSnap({
+      posts: { total: 23, active: 14, deleted: 9 },
+    }),
+    'an existing post deleted': goodSnap({
+      posts: { total: 24, active: 13, deleted: 11 },
+    }),
+    'a test post missing': goodSnap({ m5Posts: { deleted: 8 } }),
+    'a live M5 test post': goodSnap({ m5Posts: { live: 1, deleted: 8 } }),
+    'an extra operation row': goodSnap({
+      operations: [op('SUCCEEDED', 21), op('CANCELLED', 6), op('STALE', 4)],
+    }),
+    'work waiting for approval': goodSnap({
+      operations: [
+        op('SUCCEEDED', 19),
+        op('PENDING_APPROVAL', 1),
+        op('CANCELLED', 6),
+        op('STALE', 4),
+      ],
+    }),
+    'approved work not run': goodSnap({
+      operations: [
+        op('SUCCEEDED', 19),
+        op('APPROVED', 1),
+        op('CANCELLED', 6),
+        op('STALE', 4),
+      ],
+    }),
+    'a changed existing post': goodSnap({
+      existing: { count: 15, sha256: 'c'.repeat(64) },
+    }),
+  };
+  for (const [name, snap] of Object.entries(cases))
+    assert.ok(guard(snap, ref).fails.length >= 1, name);
+  assert.ok(guard(goodSnap(), null).fails.length >= 1, 'no reference snapshot');
+  assert.ok(
+    !guard(goodSnap(), ref)
+      .out.join('\n')
+      .match(/[0-9a-f]{64}/),
+    'no fingerprint printed',
+  );
+});
+
+test('dbcheck compare: the earlier operation history must stay exactly as it was', () => {
+  const cmp = (a, b) => {
+    const r = reporter(() => {});
+    compareSnapshots(a, b, r);
+    return r.fails;
+  };
+  const after = goodSnap({ posts: { total: 24, active: 15, deleted: 9 } });
+  assert.deepEqual(cmp(goodSnap(), after), []);
+  assert.equal(
+    cmp(
+      goodSnap(),
+      goodSnap({ history: { count: 31, sha256: 'b'.repeat(64) } }),
+    ).length,
+    1,
+  );
+  assert.equal(
+    cmp(
+      goodSnap(),
+      goodSnap({ history: { count: 30, sha256: 'd'.repeat(64) } }),
+    ).length,
+    1,
+  );
+  const old = goodSnap();
+  delete old.history;
+  assert.deepEqual(
+    cmp(old, after),
+    [],
+    'older snapshots without a fingerprint are skipped',
+  );
+});
+
+test('dbcheck run report: content keys, meta fields, duplicate cards, stale codes', async () => {
+  const row = (over = {}) => ({
+    status: 'SUCCEEDED',
+    ra: false,
+    action: 'CREATE',
+    size: 3000,
+    v: '2',
+    actor: 'agent:dev',
+    raw_md: false,
+    has_nonce: false,
+    ttl: 900,
+    err: null,
+    dupkey: 'e'.repeat(64),
+    reason: null,
+    dof: 0,
+    meta_keys: ['actor', 'dupKey'],
+    ...over,
+  });
+  const run = async (rows) => {
+    const r = reporter(() => {});
+    await runReport(async () => rows, 'm5-202612181300-abcd', r);
+    return r.fails;
+  };
+  assert.deepEqual(
+    await run([
+      row(),
+      row({
+        status: 'STALE',
+        ra: true,
+        has_nonce: true,
+        err: 'duplicate_changed',
+        reason: 'requested',
+        meta_keys: ['actor', 'approvalReason', 'dupKey'],
+      }),
+      row({
+        status: 'STALE',
+        ra: true,
+        has_nonce: true,
+        action: 'UPDATE',
+        dupkey: null,
+        err: 'target_changed',
+        meta_keys: ['actor', 'approvalReason'],
+      }),
+      row({
+        status: 'PENDING_APPROVAL',
+        ra: true,
+        has_nonce: true,
+        reason: 'duplicate_create',
+        dof: 2,
+        meta_keys: ['actor', 'approvalReason', 'dupKey', 'duplicateOf'],
+      }),
+      row({ status: 'FAILED', ra: true, has_nonce: true, err: 'internal' }),
+    ]),
+    [],
+  );
+  assert.equal(
+    (await run([row({ dupkey: null })])).length,
+    1,
+    'new post without a content key',
+  );
+  assert.equal(
+    (await run([row({ action: 'DELETE', dupkey: 'e'.repeat(64) })])).length,
+    1,
+    'a key on a non-create row',
+  );
+  assert.equal(
+    (await run([row({ meta_keys: ['actor', 'dupKey', 'title'] })])).length,
+    1,
+    'text in meta',
+  );
+  assert.equal(
+    (
+      await run([
+        row({
+          status: 'PENDING_APPROVAL',
+          ra: true,
+          has_nonce: true,
+          reason: 'duplicate_create',
+          dof: 0,
+        }),
+      ])
+    ).length,
+    1,
+  );
+  assert.equal((await run([row({ status: 'STALE', err: 'other' })])).length, 1);
+  assert.equal(
+    (await run([row({ status: 'FAILED', err: 'weird' })])).length,
+    1,
+  );
+});
+
+test('dbcheck sql: the M6.2 SQL shapes are only read, and the checks notice wrong types or counts', async () => {
+  const answers = (over = {}) => {
+    const a = {
+      cols: { op_resource: 'text', post_id: 'uuid', payload: 'jsonb' },
+      edge: { at_edge: false, inside_edge: true },
+      all: 30,
+      ...over,
+    };
+    return fakePg({
+      list: [
+        [/information_schema/, () => ({ rows: [a.cols] })],
+        [/at_edge/, () => ({ rows: [a.edge] })],
+        [
+          /any\(\$1::text\[\]\)/,
+          (_t, p) => ({
+            rows: [
+              {
+                n:
+                  p[0] === null || p[0].length > 1
+                    ? a.all
+                    : p[0][0] === 'SUCCEEDED'
+                      ? 30
+                      : 0,
+              },
+            ],
+          }),
+        ],
+        [
+          /^select count\(\*\)::int n from "AgentOperation"$/,
+          () => ({ rows: [{ n: a.all }] }),
+        ],
+        [/dupKey'\s*=/, () => ({ rows: [{ n: 0 }] })],
+        [/exists \(select 1 from "Post"/, () => ({ rows: [{ n: 12 }] })],
+        [/dupKey' is null/, () => ({ rows: [{ n: 30 }] })],
+      ],
+    });
+  };
+  const run = async (over) => {
+    const pg = answers(over);
+    const r = reporter(() => {});
+    await sqlCheck(async (q, p) => (await pg.query(q, p)).rows, r);
+    return { fails: r.fails, sql: pg.sql };
+  };
+  const ok = await run();
+  assert.deepEqual(ok.fails, []);
+  assert.ok(
+    ok.sql.every((x) => /^select /i.test(x)),
+    'only SELECT statements',
+  );
+  assert.equal(
+    (
+      await run({
+        cols: { op_resource: 'uuid', post_id: 'uuid', payload: 'jsonb' },
+      })
+    ).fails.length,
+    1,
+  );
+  assert.equal(
+    (await run({ edge: { at_edge: true, inside_edge: true } })).fails.length,
+    1,
+  );
+  assert.equal(
+    (await run({ edge: { at_edge: false, inside_edge: false } })).fails.length,
+    1,
+  );
+});
+
+test('dbcheck lock-test2: an approval that cannot get the caller lock ends FAILED with nothing created, then only reports', async () => {
+  const tokens = newTokens();
+  const run = async ({
+    outcome = 'ok',
+    posts = 0,
+    openRows = 0,
+    stored,
+  } = {}) => {
+    let locked = false;
+    const holder = fakePg({
+      list: [
+        [/pg_advisory_xact_lock/, () => ((locked = true), { rows: [] })],
+        [/^rollback/, () => ((locked = false), { rows: [] })],
+      ],
+    });
+    const observer = fakePg({
+      list: [
+        [/pg_locks/, () => ({ rows: [{ n: locked ? 1 : 0 }] })],
+        [/PostTranslation/, () => ({ rows: [{ n: posts }] })],
+        [
+          /status in \('APPROVED','RUNNING'\)/,
+          () => ({ rows: [{ n: openRows }] }),
+        ],
+        [
+          /select status::text status/,
+          () => ({
+            rows: [
+              stored ?? { status: 'FAILED', err: 'internal', approved: true },
+            ],
+          }),
+        ],
+        [/"requestId"=\$1/, () => ({ rows: [{ n: 0 }] })],
+      ],
+    });
+    let clock = 0;
+    const calls = [];
+    const id = '00000000-0000-4000-8000-000000000002';
+    const fetchImpl = async (url, init) => {
+      const path = new URL(url).pathname;
+      calls.push({
+        path,
+        auth: init.headers.authorization.slice(7, 12),
+        locked,
+      });
+      if (path === '/api/agent/operations')
+        return new Response(
+          JSON.stringify({
+            operation: { id },
+            approval: { nonce: 'n'.repeat(43), contentHash: 'c'.repeat(64) },
+          }),
+          { status: 202 },
+        );
+      if (locked) {
+        clock += 5000;
+        const ran = outcome === 'ran';
+        return new Response(
+          JSON.stringify({
+            approval: { status: 'APPROVED' },
+            execution: ran
+              ? { status: 'SUCCEEDED' }
+              : { status: 'FAILED', errorCode: 'internal' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          approval: { status: 'ALREADY_DECIDED' },
+          execution: { status: 'FAILED', errorCode: 'internal' },
+        }),
+        { status: 200 },
+      );
+    };
+    const out = [];
+    const r = reporter((x) => out.push(x));
+    await approvalLockTest({
+      holder,
+      observer,
+      runId: 'm5-202612181300-abcd',
+      tokens,
+      fetchImpl,
+      sleep: async () => {},
+      now: () => clock,
+      r,
+    });
+    return { r, out, calls, holder };
+  };
+  const ok = await run();
+  assert.deepEqual(ok.r.fails, [], ok.out.join('\n'));
+  assert.deepEqual(
+    ok.holder.sql.map((x) => x.split(' ')[0]),
+    ['begin', 'select', 'rollback'],
+  );
+  assert.deepEqual(
+    ok.calls.map((c) => [c.path.split('/')[3], c.auth, c.locked]),
+    [
+      ['operations', 'ozag_', false],
+      ['approvals', 'ozap_', true],
+      ['approvals', 'ozap_', false],
+    ],
+  );
+  assert.ok(!ok.out.join('\n').includes(tokens.general));
+  assert.ok(!ok.out.join('\n').includes(tokens.approval));
+  assert.ok(
+    (await run({ outcome: 'ran' })).r.fails.length >= 1,
+    'executing through the lock is a failure',
+  );
+  assert.ok(
+    (await run({ posts: 1 })).r.fails.length >= 1,
+    'a created post is a failure',
+  );
+  assert.ok(
+    (await run({ openRows: 1 })).r.fails.length >= 1,
+    'work left approved or running is a failure',
+  );
+  assert.ok(
+    (await run({ stored: { status: 'APPROVED', err: null, approved: true } })).r
+      .fails.length >= 1,
   );
 });
