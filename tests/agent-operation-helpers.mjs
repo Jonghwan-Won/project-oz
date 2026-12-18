@@ -89,7 +89,13 @@ export function memoryStore(
   let state = { posts: new Map(), ops: new Map() };
   let seq = 0;
   let chain = Promise.resolve();
-  const hooks = { afterSavePost: null, beforeInsert: null };
+  const hooks = {
+    afterSavePost: null,
+    beforeInsert: null,
+    lockActor: null,
+    beforeReissue: null,
+  };
+  const lockCalls = [];
   const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
   const clone = (s) => ({
     posts: new Map([...s.posts].map(([k, v]) => [k, structuredClone(v)])),
@@ -99,6 +105,32 @@ export function memoryStore(
   const postState = (p) => structuredClone(p);
 
   const tx = {
+    // Transactions are already serialized here, which is what the advisory lock provides in PostgreSQL.
+    async lockActor(actor) {
+      lockCalls.push(actor);
+      if (hooks.lockActor) await hooks.lockActor(actor);
+    },
+    async recentTargets({ actor, groupId, windowMs, groupLookbackMs }) {
+      const t = now();
+      const rows = [...state.ops.values()].filter(
+        (o) =>
+          o.status === 'SUCCEEDED' &&
+          !o.requiresApproval &&
+          o.resourceId &&
+          o.createdAt > t - Math.max(windowMs, groupLookbackMs) &&
+          (o.payload.meta?.actor ?? actor) === actor,
+      );
+      return {
+        window: rows
+          .filter((o) => o.createdAt > t - windowMs)
+          .map((o) => o.resourceId),
+        group: rows
+          .filter(
+            (o) => groupId !== null && o.payload.request?.groupId === groupId,
+          )
+          .map((o) => o.resourceId),
+      };
+    },
     async findByRequest(source, requestId) {
       const r = [...state.ops.values()].find(
         (o) => o.source === source && o.requestId === requestId,
@@ -246,6 +278,7 @@ export function memoryStore(
 
   const store = {
     hooks,
+    lockCalls,
     get posts() {
       return state.posts;
     },

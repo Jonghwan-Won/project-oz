@@ -30,6 +30,7 @@ function setup({ approval = true } = {}) {
         ...body,
       },
       scopes,
+      'agent:dev',
     );
   const approve = (res, over = {}) =>
     service.decide(res.body.operation.id, {
@@ -411,14 +412,18 @@ test('duplicate request: same content returns the stored result; different conte
     baseVersion: 1,
     category: 'NOTE',
   };
-  const first = await service.submit(body, DRAFT);
-  const again = await service.submit({ ...body }, DRAFT);
+  const first = await service.submit(body, DRAFT, 'agent:dev');
+  const again = await service.submit({ ...body }, DRAFT, 'agent:dev');
   assert.equal(first.status, 201);
   assert.equal(again.status, 200);
   assert.equal(again.body.replayed, true);
   assert.equal(again.body.operation.id, first.body.operation.id);
   assert.equal(store.posts.get(post.id).version, 2, 'executed once');
-  const other = await service.submit({ ...body, category: 'DEV_LOG' }, DRAFT);
+  const other = await service.submit(
+    { ...body, category: 'DEV_LOG' },
+    DRAFT,
+    'agent:dev',
+  );
   assert.equal(other.status, 409);
   assert.equal(other.body.error, 'request_conflict');
   // a replayed approval request never hands out the nonce again
@@ -428,8 +433,10 @@ test('duplicate request: same content returns the stored result; different conte
     baseVersion: 2,
     isVisible: true,
   };
-  assert.ok((await service.submit(pub, WRITE)).body.approval.nonce);
-  const replay = await service.submit(pub, WRITE);
+  assert.ok(
+    (await service.submit(pub, WRITE, 'agent:dev')).body.approval.nonce,
+  );
+  const replay = await service.submit(pub, WRITE, 'agent:dev');
   assert.equal(replay.body.approval, undefined);
 });
 
@@ -445,8 +452,8 @@ test('concurrent duplicates execute once and both answer with the same operation
     ...ko('동시'),
   };
   const [a, b] = await Promise.all([
-    service.submit(body, DRAFT),
-    service.submit({ ...body }, DRAFT),
+    service.submit(body, DRAFT, 'agent:dev'),
+    service.submit({ ...body }, DRAFT, 'agent:dev'),
   ]);
   assert.equal(a.body.operation.id, b.body.operation.id);
   assert.deepEqual([a.status, b.status].sort(), [200, 201]);
@@ -461,8 +468,8 @@ test('concurrent duplicates execute once and both answer with the same operation
     ...ko('동시 생성'),
   };
   const [c, d] = await Promise.all([
-    service.submit(create, DRAFT),
-    service.submit({ ...create }, DRAFT),
+    service.submit(create, DRAFT, 'agent:dev'),
+    service.submit({ ...create }, DRAFT, 'agent:dev'),
   ]);
   assert.equal(c.body.operation.id, d.body.operation.id);
   assert.equal(

@@ -12,6 +12,15 @@ import type { PostForm } from '@/lib/post-form';
  *  - 승인 불필요: 비공개 글 생성, 비공개 글 수정과 분류 이동(공개 상태 유지), 공개 글 단독 숨김, 단건 복구(항상 비공개)
  *  - 승인 필요: 공개 상태로 생성, 공개 전환, 공개 글의 내용·분류 변경(숨김과 섞인 경우 포함), 삭제, 여러 건 작업
  * 대상은 게시글 ID로만 지정한다. 제목 검색 같은 추정으로 대상을 고르지 않는다.
+ *
+ * 승인 상향 (M4.5, `approvalReason`): 위 정책으로 승인이 필요 없는 단건 작업도 아래면 승인을 받는다.
+ * 기존 정책이 항상 먼저다. 클라이언트는 `requireApproval: true`로 승인을 더 요구할 수만 있고 면제할 수는 없다.
+ *  - 같은 그룹(groupId, OpenClaw run 단위)에서 승인 없이 바꾼 다른 대상이 이미 있으면 → group_multi_target
+ *  - 같은 호출 주체가 최근 10분 동안 승인 없이 바꾼 서로 다른 대상이 이번 대상을 포함해 3개를 넘으면 → window_limit
+ *  집계 대상은 "승인 없이 실행되어 SUCCEEDED로 커밋된 작업"의 대상 ID뿐이다 (같은 글 반복은 1개, 새 글은 각각 1개).
+ *  실패(롤백되어 바뀐 것이 없다), 승인 대기, 승인 후 실행, 취소, 만료, STALE은 세지 않는다.
+ *  재전송(같은 requestId)은 새 기록을 만들지 않으므로 두 번 세지 않는다.
+ * groupId와 runId는 묶음 판단에만 쓴다. 인증이나 권한 판단에는 쓰지 않는다.
  */
 export const POST_OPERATION_KINDS = [
   'post.save',
@@ -26,7 +35,14 @@ export type PostAction =
   'CREATE' | 'UPDATE' | 'PUBLISH' | 'UNPUBLISH' | 'MOVE' | 'DELETE' | 'RESTORE';
 
 type CopyInput = { title?: string; summary?: string; markdown?: string };
-export type PostSaveRequest = {
+/** 요청 공통 선택 필드. 없으면 키 자체가 없다 (예전 요청과 해시가 같도록). */
+type RequestOptions = {
+  /** 실행 묶음 ID (플러그인이 OpenClaw runId로 정한다). 모델이 정하지 않는다. */
+  groupId?: string;
+  /** 승인을 처음부터 받는다 (여러 대상을 미리 알 때). true만 받는다. */
+  requireApproval?: true;
+};
+export type PostSaveRequest = RequestOptions & {
   kind: 'post.save';
   source: string;
   requestId: string;
@@ -36,7 +52,7 @@ export type PostSaveRequest = {
   isVisible: boolean | null;
   translations: { ko?: CopyInput; en?: CopyInput };
 };
-export type PostTargetsRequest = {
+export type PostTargetsRequest = RequestOptions & {
   kind: 'post.unpublish' | 'post.delete' | 'post.restore';
   source: string;
   requestId: string;
@@ -107,6 +123,7 @@ export const hashOf = (value: unknown) => sha256(canonicalJson(value));
 
 // ------------------------------------------------------------ parsing
 const REQUEST_ID = /^[A-Za-z0-9._:-]{8,100}$/;
+const GROUP_ID = /^[A-Za-z0-9:_-]{1,100}$/;
 const CATEGORY = /^[A-Z][A-Z0-9_]{0,39}$/;
 const record = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
@@ -129,9 +146,11 @@ export function parseOperationRequest(body: unknown): PostOperationRequest {
     !REQUEST_ID.test(requestId)
   )
     throw invalid();
+  const options = parseOptions(body);
   if (kind === 'post.save') {
     if (
       !onlyKeys(body, [
+        ...OPTION_KEYS,
         'kind',
         'source',
         'requestId',
@@ -189,6 +208,7 @@ export function parseOperationRequest(body: unknown): PostOperationRequest {
       kind,
       source,
       requestId,
+      ...options,
       postId: (postId as string | undefined)?.toLowerCase() ?? null,
       baseVersion: (baseVersion as number | undefined) ?? null,
       category: (category as string | undefined) ?? null,
@@ -196,7 +216,9 @@ export function parseOperationRequest(body: unknown): PostOperationRequest {
       translations: copies,
     };
   }
-  if (!onlyKeys(body, ['kind', 'source', 'requestId', 'targets']))
+  if (
+    !onlyKeys(body, [...OPTION_KEYS, 'kind', 'source', 'requestId', 'targets'])
+  )
     throw invalid('unknown_field');
   const { targets } = body;
   if (
@@ -224,7 +246,24 @@ export function parseOperationRequest(body: unknown): PostOperationRequest {
     kind: kind as PostTargetsRequest['kind'],
     source,
     requestId,
+    ...options,
     targets: list,
+  };
+}
+
+const OPTION_KEYS = ['groupId', 'requireApproval'];
+function parseOptions(body: Record<string, unknown>): RequestOptions {
+  const { groupId, requireApproval } = body;
+  if (
+    groupId !== undefined &&
+    (typeof groupId !== 'string' || !GROUP_ID.test(groupId))
+  )
+    throw invalid('invalid_group');
+  if (requireApproval !== undefined && requireApproval !== true)
+    throw invalid('approval_waiver_not_allowed');
+  return {
+    ...(groupId !== undefined ? { groupId: groupId as string } : {}),
+    ...(requireApproval === true ? { requireApproval: true as const } : {}),
   };
 }
 
@@ -288,6 +327,68 @@ export function targetIds(request: PostOperationRequest) {
       ? [request.postId]
       : []
     : request.targets.map((t) => t.postId);
+}
+
+// ------------------------------------------------------------ approval escalation
+/** 승인 상향 기준. 시간과 개수는 여기서만 바꾼다. */
+export const APPROVAL_LIMITS = Object.freeze({
+  /** 같은 호출 주체: 이 시간 안에 승인 없이 바꾼 서로 다른 대상 수를 센다 (DB 시각 기준). */
+  windowMs: 10 * 60_000,
+  /** 위 시간 안에 승인 없이 바꿀 수 있는 서로 다른 대상 수 (이번 대상 포함). 넘으면 승인. */
+  maxTargetsInWindow: 3,
+  /** 같은 그룹에서 승인 없이 바꿀 수 있는 서로 다른 대상 수. 넘으면 승인. */
+  maxTargetsPerGroup: 1,
+  /** 그룹 기록을 찾는 범위 (run 하나가 이보다 길지 않다고 본다. 넘어도 10분 창은 그대로 적용된다). */
+  groupLookbackMs: 60 * 60_000,
+  /** 승인값 재발급 최소 간격 (서버 메모리 기준, 보조 수단). */
+  reissueIntervalMs: 30_000,
+});
+export type ApprovalReason =
+  'policy' | 'requested' | 'group_multi_target' | 'window_limit';
+/** 승인 없이 실행되어 성공한 최근 작업의 대상 ID (중복 제거 전이어도 된다). */
+export type RecentTargets = {
+  window: readonly string[];
+  group: readonly string[];
+};
+
+/**
+ * 승인 사유를 정한다. 승인이 필요 없으면 null. 기존 정책(policy)과 명시 요청(requested)이 먼저이고,
+ * 그다음 그룹, 10분 창 순서로 본다. 새 글(resourceId 없음)은 항상 새 대상으로 센다.
+ */
+export function approvalReason(
+  planned: Pick<PlannedOperation, 'requiresApproval' | 'resourceId'>,
+  request: PostOperationRequest,
+  recent: RecentTargets,
+): ApprovalReason | null {
+  if (planned.requiresApproval) return 'policy';
+  if (request.requireApproval) return 'requested';
+  const target = planned.resourceId;
+  const withThis = (ids: readonly string[]) =>
+    target ? new Set([...ids, target]).size : new Set(ids).size + 1;
+  if (
+    request.groupId &&
+    withThis(recent.group) > APPROVAL_LIMITS.maxTargetsPerGroup
+  )
+    return 'group_multi_target';
+  if (withThis(recent.window) > APPROVAL_LIMITS.maxTargetsInWindow)
+    return 'window_limit';
+  return null;
+}
+
+/**
+ * 멱등성 키(requestId) 만들기 규칙 (M6 플러그인이 쓴다). 호출 주체, 실행 묶음(runId), 작업 종류,
+ * 도구 인자를 키 정렬 JSON으로 직렬화해 해시한다. 같은 run에서 같은 인자로 다시 부르면 같은 키가 되어
+ * 기존 결과를 받는다. toolCallId는 재호출마다 바뀌므로 넣지 않는다. runId가 없으면 키를 만들지 않는다.
+ */
+export function deriveRequestId(input: {
+  actor: string;
+  runId: string;
+  kind: PostOperationKind;
+  params: unknown;
+}) {
+  if (!input.actor || !input.runId)
+    throw new Error('actor and runId are required');
+  return `k1-${sha256(canonicalJson({ v: 1, ...input })).slice(0, 48)}`;
 }
 
 // ------------------------------------------------------------ planning

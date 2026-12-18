@@ -2,6 +2,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { parsePostForm, type PostForm } from '@/lib/post-form';
 import { uuid } from '@/lib/project-form';
 import {
+  APPROVAL_LIMITS,
+  approvalReason,
   convertBodies,
   digestRequest,
   hashOf,
@@ -10,10 +12,12 @@ import {
   planPostOperation,
   sha256,
   targetIds,
+  type ApprovalReason,
   type PostAction,
   type PostOperationRequest,
   type PostPlan,
   type PostState,
+  type RecentTargets,
   type RequestDigest,
 } from '@/server/agent/post-operations';
 
@@ -34,6 +38,11 @@ import {
  * 실행은 plan만 쓰므로 원문 없이도 승인 후 실행할 수 있다. 무결성은 payload 전체의 contentHash로 확인한다.
  * v2 이전 형식({ request, plan })도 읽을 수 있다 (같은 요청 판정만 원문 요청에서 해시를 다시 계산한다).
  *
+ * 승인 상향 (post-operations.ts `approvalReason`): 등록 트랜잭션은 맨 먼저 호출 주체(actor)별 advisory lock을 잡는다.
+ * 그다음 대상 잠금, 최근 기록 집계, 승인 여부 결정, 실행 또는 등록을 같은 트랜잭션에서 하므로 동시 요청이
+ * 집계 사이로 끼어들 수 없다. 잠금을 못 잡으면(시간 초과, 오류) 트랜잭션이 실패하고 아무것도 실행하지 않는다.
+ * actor는 인증된 토큰에서 라우트가 정한다 (요청 본문의 source가 아니다). 그래서 source를 바꿔도 집계를 피할 수 없다.
+ *
  * 승인 권한 분리: 승인은 `decide`로만 한다. 라우트는 승인 전용 토큰으로만 이 함수를 부른다.
  * 승인 nonce 원문은 등록 응답에 한 번만 나가고 DB에는 해시만 남는다. 조회 응답에는 nonce, 해시, 본문을 넣지 않는다.
  */
@@ -52,6 +61,8 @@ export type OperationPayload = {
   /** 원문(Markdown 포함) 요청을 정규화한 뒤의 SHA-256. 같은 requestId의 재전송 판정에 쓴다. */
   requestHash: string;
   request: RequestDigest;
+  /** 등록한 호출 주체와 승인 사유 (승인 대상일 때). */
+  meta: { actor: string; approvalReason?: ApprovalReason };
   plan: PostPlan;
 };
 /** v2 이전 형식. 새로 만들지 않고 읽기만 한다. */
@@ -113,6 +124,15 @@ export class DuplicateRequestError extends Error {}
 
 /** 저장소. 실제 구현은 agent-operation-store.ts (PostgreSQL), 테스트는 메모리 구현. */
 export interface OperationTx {
+  /** 호출 주체별 트랜잭션 범위 잠금 (커밋, 롤백 때 풀린다). 실패하면 throw. 등록 트랜잭션의 첫 잠금이다. */
+  lockActor(actor: string): Promise<void>;
+  /** 이 호출 주체가 승인 없이 실행해 성공한 최근 작업의 대상 ID (10분 창, 같은 그룹). */
+  recentTargets(query: {
+    actor: string;
+    groupId: string | null;
+    windowMs: number;
+    groupLookbackMs: number;
+  }): Promise<RecentTargets>;
   findByRequest(
     source: string,
     requestId: string,
@@ -154,6 +174,7 @@ export const PAYLOAD_MAX_BYTES = 200_000;
 const NONCE = /^[A-Za-z0-9_-]{43}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const APPROVER_ID = /^[0-9]{1,20}$/;
+const ACTOR = /^[a-z]+:[a-z0-9_-]{1,40}$/;
 const iso = (t: Time) => (t ? new Date(t).toISOString() : null);
 const sameHex = (a: string | null, b: string) =>
   !!a &&
@@ -173,6 +194,9 @@ export function operationView(row: OperationRow) {
     status: row.status,
     requiresApproval: row.requiresApproval,
     summary: row.summary,
+    approvalReason: row.requiresApproval
+      ? ('meta' in row.payload && row.payload.meta.approvalReason) || 'policy'
+      : null,
     baseVersion: row.baseVersion,
     resultVersion: row.resultVersion,
     errorCode: row.errorCode,
@@ -303,10 +327,13 @@ export function createOperationService({
     };
   }
 
+  /** actor: 인증된 호출 주체 (예: agent:dev). 라우트가 토큰 인증 결과로 정한다. */
   async function submit(
     body: unknown,
     scopes: ReadonlySet<string>,
+    actor: string,
   ): Promise<ServiceResult> {
+    if (!ACTOR.test(actor)) throw new Error('invalid actor');
     let request: PostOperationRequest;
     let bodies: ReturnType<typeof convertBodies>;
     try {
@@ -326,16 +353,32 @@ export function createOperationService({
     let failed: NewOperation | null = null;
     try {
       return await store.transaction(async (tx) => {
+        // 잠금 순서: 호출 주체 → 게시글(ID 순). 승인과 실행 경로는 호출 주체 잠금을 잡지 않으므로 순환이 없다.
+        await tx.lockActor(actor);
         const posts = await tx.lockPosts(targetIds(request));
         const planned = planPostOperation(request, bodies, posts);
-        if (planned.requiresApproval && !scopes.has('posts:write'))
+        const reason = approvalReason(
+          planned,
+          request,
+          planned.requiresApproval || request.requireApproval
+            ? { window: [], group: [] }
+            : await tx.recentTargets({
+                actor,
+                groupId: request.groupId ?? null,
+                windowMs: APPROVAL_LIMITS.windowMs,
+                groupLookbackMs: APPROVAL_LIMITS.groupLookbackMs,
+              }),
+        );
+        const requiresApproval = reason !== null;
+        if (requiresApproval && !scopes.has('posts:write'))
           throw new OperationError(403, 'forbidden_scope');
-        if (planned.requiresApproval && !approval())
+        if (requiresApproval && !approval())
           throw new OperationError(503, 'approval_unavailable');
         const payload: OperationPayload = {
           v: 2,
           requestHash,
           request: digestRequest(request),
+          meta: { actor, ...(reason ? { approvalReason: reason } : {}) },
           plan: planned.plan,
         };
         // DB 제약(payload 256KB, jsonb 텍스트 기준)보다 여유 있게 막는다.
@@ -346,14 +389,14 @@ export function createOperationService({
           requestId: request.requestId,
           resourceId: planned.resourceId,
           action: planned.action,
-          requiresApproval: planned.requiresApproval,
+          requiresApproval,
           payload,
           contentHash: hashOf(payload),
           summary: planned.summary.slice(0, 500),
           baseVersion: planned.baseVersion,
           beforeSnapshot: planned.beforeSnapshot,
         };
-        if (planned.requiresApproval) {
+        if (requiresApproval) {
           const secret = nonce();
           const row = await tx.insert({
             ...base,
@@ -362,7 +405,11 @@ export function createOperationService({
             approvalNonceHash: sha256(secret),
             errorCode: null,
           });
-          log('agent.operation.pending', { id: row.id, action: row.action });
+          log('agent.operation.pending', {
+            id: row.id,
+            action: row.action,
+            reason: reason ?? undefined,
+          });
           return {
             status: 202,
             body: {

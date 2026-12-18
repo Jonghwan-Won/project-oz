@@ -359,3 +359,30 @@ test('routes are 404 while writes are off, and the existing read routes keep wor
     200,
   );
 });
+
+test('route: the counting key comes from the authenticated token, so switching the body source does not help', async () => {
+  const { store, ops } = app();
+  const statuses = [];
+  for (const [i, source] of ['telegram', 'cli', 'telegram', 'cli'].entries()) {
+    const res = await ops.POST(
+      call(AGENT, {
+        source,
+        requestId: `route-limit-${i}0000`,
+        kind: 'post.save',
+        category: 'DEV_LOG',
+        translations: { ko: { title: `글 ${i}`, markdown: '본문' } },
+      }),
+    );
+    const body = await res.json();
+    statuses.push(`${res.status}:${body.operation.approvalReason}`);
+  }
+  assert.deepEqual(statuses, [
+    '201:null',
+    '201:null',
+    '201:null',
+    '202:window_limit',
+  ]);
+  assert.ok(
+    [...store.ops.values()].every((o) => o.payload.meta.actor === 'agent:dev'),
+  );
+});

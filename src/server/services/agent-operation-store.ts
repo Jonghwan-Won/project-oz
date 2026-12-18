@@ -30,8 +30,39 @@ const FINISHED = new Set(['SUCCEEDED', 'FAILED']);
 const CLOSED = new Set(['STALE', 'CANCELLED', 'EXPIRED']);
 const one = (rows: OperationRow[]) => rows[0] ?? null;
 
+/** advisory lock 대기 상한. 넘으면 오류로 트랜잭션이 실패한다 (승인 없이 실행하지 않는다). */
+const LOCK_TIMEOUT = '5s';
+
 export function pgTx(client: Pick<PoolClient, 'query'>): OperationTx {
   return {
+    async lockActor(actor) {
+      // 트랜잭션 범위 잠금: 커밋이나 롤백 때 저절로 풀린다. 키는 호출 주체 문자열의 64비트 해시.
+      await client.query(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        ['agent-operation:' + actor],
+      );
+    },
+    async recentTargets({ actor, groupId, windowMs, groupLookbackMs }) {
+      // 승인 없이 실행되어 성공한 작업만 센다. 시각은 DB now() 기준이라 서버 재시작과 무관하다.
+      // 예전 형식 기록(meta 없음)은 같은 호출 주체로 본다.
+      const rows = (
+        await client.query(
+          `SELECT DISTINCT "resourceId" AS id,
+            "createdAt" > now() - make_interval(secs => $2::double precision / 1000) AS in_window,
+            ($3::text IS NOT NULL AND payload->'request'->>'groupId' = $3::text) AS in_group
+          FROM "AgentOperation"
+          WHERE status = 'SUCCEEDED' AND NOT "requiresApproval" AND "resourceId" IS NOT NULL
+            AND "createdAt" > now() - make_interval(secs => $4::double precision / 1000)
+            AND COALESCE(payload->'meta'->>'actor', $1::text) = $1::text`,
+          [actor, windowMs, groupId, Math.max(windowMs, groupLookbackMs)],
+        )
+      ).rows as { id: string; in_window: boolean; in_group: boolean }[];
+      return {
+        window: rows.filter((r) => r.in_window).map((r) => r.id),
+        group: rows.filter((r) => r.in_group).map((r) => r.id),
+      };
+    },
     async findByRequest(source, requestId) {
       return one(
         (

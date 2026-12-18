@@ -21,9 +21,11 @@ export const POST = withRequestLogging(
     const body = await readAgentJson(request, MAX_BODY);
     if (!body.ok) return body.response;
     try {
+      // 호출 주체는 인증된 토큰으로 정한다 (본문의 source가 아니다). 승인 상향 집계와 잠금의 기준이다.
       const result = await operationService.submit(
         body.value,
         auth.principal.scopes,
+        `agent:${auth.principal.environment}`,
       );
       return agentJson(result.body, result.status);
     } catch {
