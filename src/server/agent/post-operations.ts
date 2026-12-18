@@ -245,6 +245,42 @@ export function convertBodies(request: PostOperationRequest) {
   return bodies;
 }
 
+// ------------------------------------------------------------ stored request digest
+/**
+ * 작업 기록(payload)에 남기는 요청 요약. Markdown 원문 대신 SHA-256과 글자 수(코드 포인트)만 둔다.
+ * 실행, 재시도, STALE 판정은 변환된 plan만 쓰고, 같은 요청 판정은 원문을 포함한 요청 해시(requestHash)로 한다.
+ */
+export type MarkdownDigest = { sha256: string; chars: number };
+type CopyDigest = {
+  title?: string;
+  summary?: string;
+  markdown?: MarkdownDigest;
+};
+export type RequestDigest =
+  | (Omit<PostSaveRequest, 'translations'> & {
+      translations: { ko?: CopyDigest; en?: CopyDigest };
+    })
+  | PostTargetsRequest;
+
+export function digestRequest(request: PostOperationRequest): RequestDigest {
+  if (request.kind !== 'post.save') return request;
+  const translations: { ko?: CopyDigest; en?: CopyDigest } = {};
+  for (const locale of ['ko', 'en'] as const) {
+    const copy = request.translations[locale];
+    if (!copy) continue;
+    const { markdown, ...rest } = copy;
+    translations[locale] = {
+      ...rest,
+      ...(markdown !== undefined
+        ? {
+            markdown: { sha256: sha256(markdown), chars: [...markdown].length },
+          }
+        : {}),
+    };
+  }
+  return { ...request, translations };
+}
+
 /** 요청 대상 게시글 ID 목록 (잠글 순서대로 정렬). */
 export function targetIds(request: PostOperationRequest) {
   return request.kind === 'post.save'

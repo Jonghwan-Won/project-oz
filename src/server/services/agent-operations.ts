@@ -3,6 +3,7 @@ import { parsePostForm, type PostForm } from '@/lib/post-form';
 import { uuid } from '@/lib/project-form';
 import {
   convertBodies,
+  digestRequest,
   hashOf,
   OperationError,
   parseOperationRequest,
@@ -13,6 +14,7 @@ import {
   type PostOperationRequest,
   type PostPlan,
   type PostState,
+  type RequestDigest,
 } from '@/server/agent/post-operations';
 
 /**
@@ -28,6 +30,10 @@ import {
  *  - 승인 대기와 승인 후 미실행 작업은 등록 15분 뒤 EXPIRED (조회와 승인 시점에 정리).
  *  - 같은 (source, requestId)로 같은 내용을 다시 보내면 기존 결과를 돌려주고, 내용이 다르면 409.
  *
+ * 작업 기록(payload, v2)에는 Markdown 원문을 두지 않는다: 요청 해시, 요청 요약(Markdown은 해시와 글자 수), 변환된 plan.
+ * 실행은 plan만 쓰므로 원문 없이도 승인 후 실행할 수 있다. 무결성은 payload 전체의 contentHash로 확인한다.
+ * v2 이전 형식({ request, plan })도 읽을 수 있다 (같은 요청 판정만 원문 요청에서 해시를 다시 계산한다).
+ *
  * 승인 권한 분리: 승인은 `decide`로만 한다. 라우트는 승인 전용 토큰으로만 이 함수를 부른다.
  * 승인 nonce 원문은 등록 응답에 한 번만 나가고 DB에는 해시만 남는다. 조회 응답에는 nonce, 해시, 본문을 넣지 않는다.
  */
@@ -42,9 +48,19 @@ export type OperationStatus =
   | 'STALE';
 type Time = Date | string | null;
 export type OperationPayload = {
-  request: PostOperationRequest;
+  v: 2;
+  /** 원문(Markdown 포함) 요청을 정규화한 뒤의 SHA-256. 같은 requestId의 재전송 판정에 쓴다. */
+  requestHash: string;
+  request: RequestDigest;
   plan: PostPlan;
 };
+/** v2 이전 형식. 새로 만들지 않고 읽기만 한다. */
+export type LegacyPayload = { request: PostOperationRequest; plan: PostPlan };
+export type StoredPayload = OperationPayload | LegacyPayload;
+export const requestHashOf = (payload: StoredPayload) =>
+  'v' in payload && payload.v === 2
+    ? payload.requestHash
+    : hashOf(payload.request);
 export type OperationRow = {
   id: string;
   source: string;
@@ -54,7 +70,7 @@ export type OperationRow = {
   action: PostAction;
   status: OperationStatus;
   requiresApproval: boolean;
-  payload: OperationPayload;
+  payload: StoredPayload;
   contentHash: string;
   summary: string;
   baseVersion: number | null;
@@ -279,7 +295,7 @@ export function createOperationService({
       tx.findByRequest(source, requestId),
     );
     if (!existing) return null;
-    if (hashOf(existing.payload.request) !== requestHash)
+    if (requestHashOf(existing.payload) !== requestHash)
       return fail(409, 'request_conflict');
     return {
       status: 200,
@@ -316,7 +332,12 @@ export function createOperationService({
           throw new OperationError(403, 'forbidden_scope');
         if (planned.requiresApproval && !approval())
           throw new OperationError(503, 'approval_unavailable');
-        const payload: OperationPayload = { request, plan: planned.plan };
+        const payload: OperationPayload = {
+          v: 2,
+          requestHash,
+          request: digestRequest(request),
+          plan: planned.plan,
+        };
         // DB 제약(payload 256KB, jsonb 텍스트 기준)보다 여유 있게 막는다.
         if (Buffer.byteLength(JSON.stringify(payload)) > PAYLOAD_MAX_BYTES)
           throw new OperationError(413, 'payload_too_large');
