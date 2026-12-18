@@ -121,6 +121,16 @@ export async function snapshot(q, { excludeRun = null } = {}) {
      where not exists (select 1 from "PostTranslation" t where t."postId"=p.id and t.title like '[M5 m5-%')
      order by p.id`,
   );
+  // Every post (the 15 existing and the 9 soft-deleted M5 test posts, deleted ones too), except those this run made.
+  const all = await q(
+    `select p.id, p.version, p."isVisible", p."deletedAt" is not null deleted, p.category,
+       coalesce((select jsonb_agg(jsonb_build_object('l',t.locale,'t',t.title,'s',t.summary,'b',t.body) order by t.locale)
+         from "PostTranslation" t where t."postId"=p.id),'[]'::jsonb)::text tr
+     from "Post" p
+     where $1::text is null or not exists (select 1 from "PostTranslation" t where t."postId"=p.id and t.title like $1)
+     order by p.id`,
+    [excludeRun ? `[M5 ${excludeRun}]%` : null],
+  );
   // Every operation row except this run's own, as one fingerprint (the earlier history must stay as it is).
   const hist = await q(
     `select id, "requestId", status::text s, "contentHash" h, action::text a, "resourceId" r, "errorCode" e,
@@ -131,6 +141,10 @@ export async function snapshot(q, { excludeRun = null } = {}) {
   return {
     posts,
     translations: tr.n,
+    allPosts: {
+      count: all.length,
+      sha256: sha256(all.map((x) => JSON.stringify(x)).join('\n')),
+    },
     history: {
       count: hist.length,
       sha256: sha256(hist.map((x) => JSON.stringify(x)).join('\n')),
@@ -212,6 +226,13 @@ export function compareSnapshots(a, b, r) {
     other(a) === other(b),
     `${other(a)} → ${other(b)}`,
   );
+  if (a.allPosts && b.allPosts)
+    r.check(
+      'all earlier posts unchanged, test posts included (count and fingerprint)',
+      a.allPosts.count === b.allPosts.count &&
+        a.allPosts.sha256 === b.allPosts.sha256,
+      `${a.allPosts.count} → ${b.allPosts.count}`,
+    );
   if (a.history && b.history)
     r.check(
       'earlier AgentOperation history unchanged (rows and fingerprint)',
@@ -542,20 +563,116 @@ export async function lockTest({
   }
 }
 
+/**
+ * Columns the M6.2 SQL touches, exactly as the Prisma schema and the migrations declare them
+ * (a test reads schema.prisma and the migrations and fails if this table drifts from them).
+ * dataType/length/udt/nullable are information_schema values.
+ */
+const col = (table, column, dataType, length, nullable, udt = null) => ({
+  table,
+  column,
+  dataType,
+  length,
+  nullable,
+  udt,
+});
+export const SCHEMA_EXPECT = Object.freeze([
+  col('AgentOperation', 'id', 'uuid', null, false),
+  col('AgentOperation', 'requestId', 'character varying', 100, false),
+  col(
+    'AgentOperation',
+    'resourceType',
+    'USER-DEFINED',
+    null,
+    false,
+    'AgentResourceType',
+  ),
+  col('AgentOperation', 'resourceId', 'character varying', 100, true),
+  col('AgentOperation', 'action', 'USER-DEFINED', null, false, 'AgentAction'),
+  col(
+    'AgentOperation',
+    'status',
+    'USER-DEFINED',
+    null,
+    false,
+    'AgentOperationStatus',
+  ),
+  col('AgentOperation', 'requiresApproval', 'boolean', null, false),
+  col('AgentOperation', 'payload', 'jsonb', null, false),
+  col('AgentOperation', 'contentHash', 'character', 64, false),
+  col('AgentOperation', 'approvalNonceHash', 'character', 64, true),
+  col('AgentOperation', 'errorCode', 'character varying', 60, true),
+  col('AgentOperation', 'expiresAt', 'timestamp with time zone', null, false),
+  col('AgentOperation', 'createdAt', 'timestamp with time zone', null, false),
+  col('Post', 'id', 'uuid', null, false),
+  col('Post', 'deletedAt', 'timestamp with time zone', null, true),
+  col('Post', 'version', 'integer', null, false),
+]);
+
+/** Differences between the real columns (information_schema rows) and the expected table. Empty means identical. */
+export function compareSchema(rows, expect = SCHEMA_EXPECT) {
+  const out = [];
+  for (const e of expect) {
+    const got = rows.find((x) => x.t === e.table && x.c === e.column);
+    const name = `${e.table}.${e.column}`;
+    if (!got) {
+      out.push(`${name}: column missing`);
+      continue;
+    }
+    const gotLen =
+      got.len === null || got.len === undefined ? null : Number(got.len);
+    const gotNull = got.nl === 'YES';
+    if (got.dt !== e.dataType)
+      out.push(`${name}: type ${got.dt}, expected ${e.dataType}`);
+    else if (gotLen !== e.length)
+      out.push(
+        `${name}: length ${gotLen ?? 'none'}, expected ${e.length ?? 'none'}`,
+      );
+    else if (e.udt && got.udt !== e.udt)
+      out.push(`${name}: enum ${got.udt}, expected ${e.udt}`);
+    else if (gotNull !== e.nullable)
+      out.push(`${name}: nullable ${gotNull}, expected ${e.nullable}`);
+  }
+  return out;
+}
+
 /** Read-only: the SQL shapes M6.2 relies on, run on the real server (types, null parameter, 24-hour arithmetic). */
 export async function sqlCheck(q, r) {
-  const [cols] = await q(
-    `select
-       (select data_type from information_schema.columns where table_schema='public' and table_name='AgentOperation' and column_name='resourceId') op_resource,
-       (select data_type from information_schema.columns where table_schema='public' and table_name='Post' and column_name='id') post_id,
-       (select data_type from information_schema.columns where table_schema='public' and table_name='AgentOperation' and column_name='payload') payload`,
+  // A) the real DB schema equals the Prisma schema and the migrations (exact types and lengths, no leniency)
+  const rows = await q(
+    `select table_name t, column_name c, data_type dt, character_maximum_length len, udt_name udt, is_nullable nl
+     from information_schema.columns where table_schema = 'public' and table_name in ('AgentOperation', 'Post')`,
+  );
+  const diffs = compareSchema(rows);
+  const bad = (table) => diffs.filter((d) => d.startsWith(`${table}.`));
+  r.check(
+    'schema: AgentOperation.resourceId is character varying(100), nullable (Prisma @db.VarChar(100))',
+    !diffs.some((d) => d.startsWith('AgentOperation.resourceId')),
+    diffs.find((d) => d.startsWith('AgentOperation.resourceId')) ??
+      'varchar(100)',
   );
   r.check(
-    'column types: operation resourceId text, post id uuid, payload jsonb',
-    cols.op_resource === 'text' &&
-      cols.post_id === 'uuid' &&
-      cols.payload === 'jsonb',
-    `${cols.op_resource}/${cols.post_id}/${cols.payload}`,
+    `schema: the other ${SCHEMA_EXPECT.filter((e) => e.table === 'AgentOperation').length - 1} AgentOperation columns match`,
+    bad('AgentOperation').filter(
+      (d) => !d.startsWith('AgentOperation.resourceId'),
+    ).length === 0,
+    bad('AgentOperation')
+      .filter((d) => !d.startsWith('AgentOperation.resourceId'))
+      .join('; ') || 'ok',
+  );
+  r.check(
+    'schema: Post id, deletedAt and version match',
+    bad('Post').length === 0,
+    bad('Post').join('; ') || 'ok',
+  );
+  // B) service SQL compatibility (separate from the schema check): the queries M6.2 sends must run on these types
+  const compat = await q(
+    `select count(*)::int n from "AgentOperation" o where exists (select 1 from "Post" p where p.id::text = o."resourceId")`,
+  );
+  r.check(
+    'service SQL: a uuid post id compares with the varchar resourceId (id::text = resourceId)',
+    Number.isInteger(compat[0].n),
+    `${compat[0].n}`,
   );
   // 24 hours in the same arithmetic the duplicate lookup uses; the boundary instant itself is excluded
   const [edge] = await q(
@@ -564,7 +681,7 @@ export async function sqlCheck(q, r) {
     [24 * 60 * 60_000],
   );
   r.check(
-    '24-hour window: exactly 24h old is out, 1 ms younger is in',
+    'service SQL: 24-hour window, exactly 24h old is out, 1 ms younger is in',
     edge.at_edge === false && edge.inside_edge === true,
     `${edge.at_edge}/${edge.inside_edge}`,
   );
@@ -585,7 +702,7 @@ export async function sqlCheck(q, r) {
   for (const st of statuses) sum += (await q(filter, [[st]]))[0].n;
   const every = (await q(filter, [statuses]))[0].n;
   r.check(
-    'status filter SQL: null means all; one status at a time adds up',
+    'service SQL: status filter, null means all; one status at a time adds up',
     none === all[0].n && sum === none && every === none,
     `all=${none} sum=${sum}`,
   );
@@ -593,13 +710,16 @@ export async function sqlCheck(q, r) {
     `select count(*)::int n from "AgentOperation" where payload->'meta'->>'actor' = $1::text and payload->'meta'->>'dupKey' = $2::text`,
     ['agent:dev', 'f'.repeat(64)],
   );
-  r.check('content key lookup runs and matches nothing', keyed[0].n === 0);
+  r.check(
+    'service SQL: content key lookup runs and matches nothing',
+    keyed[0].n === 0,
+  );
   const joined = await q(
     `select count(*)::int n from "AgentOperation" o where o."resourceType"='POST' and o.action='CREATE' and o.status='SUCCEEDED'
        and exists (select 1 from "Post" p where p.id::text = o."resourceId" and p."deletedAt" is null)`,
   );
   r.check(
-    'operation → live post join runs',
+    'service SQL: operation → live post join runs',
     Number.isInteger(joined[0].n),
     `${joined[0].n}`,
   );
@@ -607,7 +727,7 @@ export async function sqlCheck(q, r) {
     `select count(*)::int n from "AgentOperation" where payload->'meta'->>'dupKey' is null and "requestId" like 'm5-%'`,
   );
   r.check(
-    'earlier rows have no content key (never matched as duplicates)',
+    'service SQL: earlier rows have no content key (never matched as duplicates)',
     old[0].n >= 30,
     `${old[0].n}`,
   );

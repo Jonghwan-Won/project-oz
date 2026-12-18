@@ -36,6 +36,8 @@ import {
 } from '../scripts/agent-operation/m5/smoke.mjs';
 import {
   M62B_BASELINE,
+  SCHEMA_EXPECT,
+  compareSchema,
   approvalLockTest,
   baselineGuard,
   compareSnapshots,
@@ -1409,17 +1411,33 @@ test('dbcheck run report: content keys, meta fields, duplicate cards, stale code
   );
 });
 
+/** information_schema rows for the expected columns; change = field overrides, or null to drop the column. */
+function schemaRows(change = {}, column = 'resourceId') {
+  return SCHEMA_EXPECT.flatMap((e) => {
+    const row = {
+      t: e.table,
+      c: e.column,
+      dt: e.dataType,
+      len: e.length,
+      udt: e.udt ?? e.dataType,
+      nl: e.nullable ? 'YES' : 'NO',
+    };
+    if (e.column !== column || e.table !== 'AgentOperation') return [row];
+    return change === null ? [] : [{ ...row, ...change }];
+  });
+}
+
 test('dbcheck sql: the M6.2 SQL shapes are only read, and the checks notice wrong types or counts', async () => {
   const answers = (over = {}) => {
     const a = {
-      cols: { op_resource: 'text', post_id: 'uuid', payload: 'jsonb' },
+      rows: schemaRows(),
       edge: { at_edge: false, inside_edge: true },
       all: 30,
       ...over,
     };
     return fakePg({
       list: [
-        [/information_schema/, () => ({ rows: [a.cols] })],
+        [/information_schema/, () => ({ rows: a.rows })],
         [/at_edge/, () => ({ rows: [a.edge] })],
         [
           /any\(\$1::text\[\]\)/,
@@ -1458,10 +1476,45 @@ test('dbcheck sql: the M6.2 SQL shapes are only read, and the checks notice wron
     ok.sql.every((x) => /^select /i.test(x)),
     'only SELECT statements',
   );
+  // exact schema match: only varchar(100) is right for resourceId; everything else fails that one check
+  const resourceFails = async (change) => {
+    const out = await run({ rows: schemaRows(change) });
+    return out.fails.filter((f) => f.includes('resourceId'));
+  };
+  const cases = {
+    TEXT: { dt: 'text', len: null },
+    'VARCHAR(10)': { len: 10 },
+    'VARCHAR(255)': { len: 255 },
+    'VARCHAR without a length': { len: null },
+    'another data type': { dt: 'integer', len: null },
+    'NOT NULL instead of nullable': { nl: 'NO' },
+  };
+  for (const [name, change] of Object.entries(cases))
+    assert.equal((await resourceFails(change)).length, 1, name);
+  assert.equal(
+    (await run({ rows: schemaRows(null) })).fails.filter((f) =>
+      f.includes('resourceId'),
+    ).length,
+    1,
+    'column missing',
+  );
+  // other columns: wrong type, wrong length, wrong enum, missing, wrong table
+  const other = async (column, change) =>
+    (await run({ rows: schemaRows(change, column) })).fails;
+  assert.equal((await other('payload', { dt: 'json' })).length, 1);
+  assert.equal((await other('contentHash', { len: 128 })).length, 1);
+  assert.equal((await other('status', { udt: 'SomethingElse' })).length, 1);
+  assert.equal(
+    (await other('expiresAt', { dt: 'timestamp without time zone' })).length,
+    1,
+  );
+  assert.equal((await other('id', { dt: 'text' })).length, 1);
   assert.equal(
     (
       await run({
-        cols: { op_resource: 'uuid', post_id: 'uuid', payload: 'jsonb' },
+        rows: schemaRows().filter(
+          (x) => !(x.t === 'Post' && x.c === 'version'),
+        ),
       })
     ).fails.length,
     1,
@@ -1594,5 +1647,169 @@ test('dbcheck lock-test2: an approval that cannot get the caller lock ends FAILE
   assert.ok(
     (await run({ stored: { status: 'APPROVED', err: null, approved: true } })).r
       .fails.length >= 1,
+  );
+});
+
+// ------------------------------------------------------------ schema expectations and full-post fingerprint
+test('dbcheck schema: the expectation table equals schema.prisma and the migrations, column by column', () => {
+  const read = (f) => fs.readFileSync(path.join(process.cwd(), f), 'utf8');
+  const prisma = read('prisma/schema.prisma');
+  const migrations = fs
+    .readdirSync(path.join(process.cwd(), 'prisma/migrations'))
+    .filter((d) => /^\d+_/.test(d))
+    .sort()
+    .map((d) => read(`prisma/migrations/${d}/migration.sql`))
+    .join('\n');
+  const model = (name) =>
+    prisma.match(new RegExp(`^model ${name} \\{([\\s\\S]*?)^\\}`, 'm'))?.[1] ??
+    '';
+  const table = (name) =>
+    migrations.match(
+      new RegExp(
+        `CREATE TABLE "${name}" \\(([\\s\\S]*?)\\n\\s*(?:CONSTRAINT|\\);|\\))`,
+      ),
+    )?.[1] ?? '';
+  const prismaType = (e) =>
+    ({
+      uuid: ['String', '@db.Uuid'],
+      'character varying': ['String', `@db.VarChar(${e.length})`],
+      character: ['String', `@db.Char(${e.length})`],
+      jsonb: ['Json', '@db.JsonB'],
+      boolean: ['Boolean', null],
+      integer: ['Int', null],
+      'timestamp with time zone': ['DateTime', '@db.Timestamptz(6)'],
+      'USER-DEFINED': [e.udt, null],
+    })[e.dataType];
+  const sqlType = (e) =>
+    ({
+      uuid: 'UUID',
+      'character varying': `VARCHAR(${e.length})`,
+      character: `CHAR(${e.length})`,
+      jsonb: 'JSONB',
+      boolean: 'BOOLEAN',
+      integer: 'INTEGER',
+      'timestamp with time zone': 'TIMESTAMPTZ(6)',
+      'USER-DEFINED': `"${e.udt}"`,
+    })[e.dataType];
+  assert.ok(SCHEMA_EXPECT.length >= 16);
+  for (const e of SCHEMA_EXPECT) {
+    const name = `${e.table}.${e.column}`;
+    // schema.prisma
+    const line = model(e.table)
+      .split('\n')
+      .find((l) => new RegExp(`^\\s*${e.column}\\s`).test(l));
+    assert.ok(line, `${name}: not in schema.prisma`);
+    const [, type, ...attrs] = line.trim().split(/\s+/);
+    const [pt, attr] = prismaType(e);
+    assert.equal(type.replace('?', ''), pt, `${name}: Prisma type`);
+    assert.equal(type.endsWith('?'), e.nullable, `${name}: Prisma nullability`);
+    if (attr)
+      assert.ok(
+        attrs.includes(attr),
+        `${name}: Prisma ${attr} (got ${attrs.join(' ')})`,
+      );
+    // migration
+    const sql = table(e.table)
+      .split('\n')
+      .find((l) => new RegExp(`^\\s*"${e.column}"\\s`).test(l));
+    assert.ok(sql, `${name}: not in the migration`);
+    assert.ok(
+      sql.includes(` ${sqlType(e)}`),
+      `${name}: migration type ${sqlType(e)} (got ${sql.trim()})`,
+    );
+    const notNull = /NOT NULL|PRIMARY KEY/.test(sql);
+    assert.equal(notNull, !e.nullable, `${name}: migration nullability`);
+  }
+  // the column the failed check was about
+  const rid = SCHEMA_EXPECT.find((e) => e.column === 'resourceId');
+  assert.deepEqual(
+    [rid.dataType, rid.length, rid.nullable],
+    ['character varying', 100, true],
+  );
+});
+
+test('dbcheck schema: compareSchema accepts the exact schema and names every kind of difference', () => {
+  assert.deepEqual(compareSchema(schemaRows()), []);
+  const one = (change) => compareSchema(schemaRows(change));
+  assert.match(one({ dt: 'text', len: null })[0], /resourceId: type text/);
+  assert.match(one({ len: 10 })[0], /length 10, expected 100/);
+  assert.match(one({ len: 255 })[0], /length 255, expected 100/);
+  assert.match(one({ len: null })[0], /length none, expected 100/);
+  assert.match(
+    compareSchema(schemaRows(null))[0],
+    /resourceId: column missing/,
+  );
+  assert.match(one({ nl: 'NO' })[0], /nullable false, expected true/);
+  const rows = schemaRows();
+  rows.find((x) => x.c === 'status').udt = 'Other';
+  assert.match(compareSchema(rows)[0], /status: enum Other/);
+});
+
+test("dbcheck snapshot: every post is fingerprinted, test posts included; this run's posts are left out", async () => {
+  const seen = [];
+  const rowsFor = (kind) => (kind === 'all' ? [{ id: 'a' }, { id: 'b' }] : []);
+  const q = async (text, params) => {
+    seen.push({ text: text.replace(/\s+/g, ' '), params });
+    if (/select p\.id, p\.version/.test(text) && !/m5-%/.test(text))
+      return rowsFor('all');
+    if (/count\(\*\)::int total/.test(text))
+      return [{ total: 2, active: 1, deleted: 1, visible: 1 }];
+    if (/count\(\*\)::int n from "PostTranslation"/.test(text))
+      return [{ n: 2 }];
+    return [];
+  };
+  const { snapshot } =
+    await import('../scripts/agent-operation/m5/dbcheck.mjs');
+  const all = await snapshot(q, { excludeRun: 'm5-202612181500-abcd' });
+  assert.equal(all.allPosts.count, 2);
+  assert.match(all.allPosts.sha256, /^[0-9a-f]{64}$/);
+  const query = seen.find(
+    (x) =>
+      /\$1::text is null or not exists/.test(x.text) &&
+      /p\.id, p\.version/.test(x.text),
+  );
+  assert.ok(query, 'the all-posts query takes the run to leave out');
+  assert.deepEqual(query.params, ['[M5 m5-202612181500-abcd]%']);
+  assert.doesNotMatch(
+    query.text,
+    /deletedAt" is null/,
+    'deleted posts are included',
+  );
+  seen.length = 0;
+  const none = await snapshot(q);
+  const plain = seen.find(
+    (x) =>
+      /\$1::text is null or not exists/.test(x.text) &&
+      /p\.id, p\.version/.test(x.text),
+  );
+  assert.deepEqual(plain.params, [null], 'no run to leave out');
+  assert.equal(none.allPosts.count, 2);
+});
+
+test('dbcheck compare: all 24 earlier posts, test posts included, must stay as they were', () => {
+  const cmp = (a, b) => {
+    const r = reporter(() => {});
+    compareSnapshots(a, b, r);
+    return r.fails;
+  };
+  const base = goodSnap({ allPosts: { count: 24, sha256: 'p'.repeat(64) } });
+  const after = goodSnap({ allPosts: { count: 24, sha256: 'p'.repeat(64) } });
+  assert.deepEqual(cmp(base, after), []);
+  assert.equal(
+    cmp(base, goodSnap({ allPosts: { count: 24, sha256: 'q'.repeat(64) } }))
+      .length,
+    1,
+    'a test post changed',
+  );
+  assert.equal(
+    cmp(base, goodSnap({ allPosts: { count: 23, sha256: 'p'.repeat(64) } }))
+      .length,
+    1,
+    'a post is gone',
+  );
+  assert.deepEqual(
+    cmp(goodSnap(), after),
+    [],
+    'a snapshot without the fingerprint is skipped',
   );
 });
