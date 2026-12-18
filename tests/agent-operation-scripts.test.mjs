@@ -166,3 +166,92 @@ test('D-2 wrapper: hidden password, pre-check, typed confirmation, apply, then v
     'prisma is only invoked inside apply.mjs',
   );
 });
+
+// The expected DEV target lives outside the repository. Fake values only (documentation IP range).
+test('target config: loaded only from a private, well-formed file; anything else fails closed', async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, rmSync } =
+    await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const root = mkdtempSync(path.join(os.tmpdir(), 'agentop-target-'));
+  try {
+    const dir = path.join(root, 'cfg');
+    const file = path.join(dir, 'target.json');
+    const good = {
+      host: '127.0.0.1',
+      port: 25432,
+      database: 'example_db',
+      adminUser: 'example_admin',
+      appUser: 'example_app',
+      serverIp: '192.0.2.10',
+      version: '17.6',
+      baselineCounts: { Post: 3, _prisma_migrations: 12 },
+    };
+    const { mkdirSync } = await import('node:fs');
+    const write = (value, { dirMode = 0o700, fileMode = 0o600 } = {}) => {
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        file,
+        typeof value === 'string' ? value : JSON.stringify(value),
+      );
+      chmodSync(file, fileMode);
+      chmodSync(dir, dirMode);
+    };
+    write(good);
+    const { DEV, BASELINE_COUNTS } = loadTarget(file);
+    assert.equal(DEV.adminUser, 'example_admin');
+    assert.equal(DEV.serverIp.test('192.0.2.10'), true);
+    assert.equal(DEV.serverIp.test('192.0.2.10/32'), true);
+    assert.equal(DEV.serverIp.test('192.0.2.100'), false, 'exact address only');
+    assert.equal(DEV.version.test('17.6'), true);
+    assert.equal(DEV.version.test('17.60'), false);
+    assert.equal(BASELINE_COUNTS.Post, 3);
+    assert.ok(Object.isFrozen(DEV) && Object.isFrozen(BASELINE_COUNTS));
+
+    const bad = [
+      [() => rmSync(dir, { recursive: true, force: true }), /missing/],
+      [() => write(good, { dirMode: 0o755 }), /directory must have mode 700/],
+      [() => write(good, { fileMode: 0o644 }), /mode 600/],
+      [() => write('{not json'), /not valid JSON/],
+      [() => write({ ...good, password: 'x' }), /exactly the keys/],
+      [() => write({ ...good, host: '203.0.113.5' }), /loopback/],
+      [() => write({ ...good, serverIp: '192.0.2' }), /serverIp/],
+      [() => write({ ...good, appUser: 'example_admin' }), /role names/],
+      [() => write({ ...good, adminUser: 'Robert"); drop' }), /role names/],
+      [
+        () => write({ ...good, baselineCounts: { Post: -1 } }),
+        /baselineCounts/,
+      ],
+    ];
+    for (const [setup, reason] of bad) {
+      setup();
+      assert.throws(() => loadTarget(file), reason);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scripts load the target before reading the password or touching the DB', () => {
+  for (const f of ['precheck.mjs', 'apply.mjs', 'verify.mjs']) {
+    const s = read(f);
+    const target = s.indexOf('= targetOrExit();');
+    assert.ok(target > 0, f);
+    for (const later of ['readFileSync(0', 'new Client(', 'spawnSync('])
+      if (s.includes(later))
+        assert.ok(s.indexOf(later) > target, `${f}: ${later}`);
+    assert.doesNotMatch(
+      s,
+      /process\.env\.[A-Z_]*TARGET/,
+      `${f}: target path is fixed`,
+    );
+  }
+  const expect = read('expect.mjs');
+  assert.doesNotMatch(
+    expect,
+    /\b(10|172|192)\.\d+\.\d+\.\d+\b/,
+    'no addresses in the repo',
+  );
+  assert.match(expect, /process\.exit\(2\)/);
+});
