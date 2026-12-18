@@ -7,7 +7,13 @@ import { randomUUID } from 'node:crypto';
 import { realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pool } from '@/server/db';
-import { assetInUseSql, portfolioAssetIds } from '@/server/portfolio-assets';
+import {
+  assetInUseSql,
+  assetPublicUseSql,
+  portfolioAssetIds,
+  publicPostLinkSql,
+  publicProjectLinkSql,
+} from '@/server/portfolio-assets';
 import {
   assetIdsValid,
   emptyAssetSearch,
@@ -34,15 +40,20 @@ export async function getAdminAssets(
     };
   // [이력서 ID, 포트폴리오 ID] 순서. 지정되지 않은 값은 빈 문자열이다.
   const portfolioIds = portfolioAssetIds();
+  // 공개 읽기 전용: 공개 콘텐츠에서 쓰이는 파일만, 공개 쪽 연결만 보여 준다.
+  // 비공개 글에만 연결된 파일과 미사용 파일은 존재, 크기, 날짜 모두 드러내지 않는다.
+  const visibleAsset = publicOnly ? `AND ${assetPublicUseSql('a', '$4')}` : '';
+  const projectLink = publicOnly ? `AND ${publicProjectLinkSql('pa')}` : '';
+  const postLink = publicOnly ? `AND ${publicPostLinkSql('pa')}` : '';
   const [result, totals] = await Promise.all([
     pool.query<AdminAsset>(
       `SELECT a.id,${publicOnly ? "'비공개 파일명'" : 'a."originalName"'} AS name,a."byteSize"::float8 AS size,to_char(a."createdAt" AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
     COALESCE((SELECT jsonb_agg(u) FROM (
-      SELECT 'project' AS type,${publicOnly ? 'NULL::text' : 'p.id::text'} AS id,${publicOnly ? "'프로젝트'" : 'COALESCE(t.title,p.slug)'} AS title,pa.usage::text AS usage,(p."deletedAt" IS NOT NULL) AS deleted FROM "ProjectAsset" pa JOIN "Project" p ON p.id=pa."projectId" LEFT JOIN "ProjectTranslation" t ON t."projectId"=p.id AND t.locale='ko' WHERE pa."assetId"=a.id
-      UNION ALL SELECT 'post',${publicOnly ? 'NULL::text' : 'p.id::text'},${publicOnly ? "'게시글'" : 'COALESCE(t.title,p.slug)'},'INLINE',(p."deletedAt" IS NOT NULL) FROM "PostAsset" pa JOIN "Post" p ON p.id=pa."postId" LEFT JOIN "PostTranslation" t ON t."postId"=p.id AND t.locale='ko' WHERE pa."assetId"=a.id
+      SELECT 'project' AS type,${publicOnly ? 'NULL::text' : 'p.id::text'} AS id,${publicOnly ? "'프로젝트'" : 'COALESCE(t.title,p.slug)'} AS title,pa.usage::text AS usage,(p."deletedAt" IS NOT NULL) AS deleted FROM "ProjectAsset" pa JOIN "Project" p ON p.id=pa."projectId" LEFT JOIN "ProjectTranslation" t ON t."projectId"=p.id AND t.locale='ko' WHERE pa."assetId"=a.id ${projectLink}
+      UNION ALL SELECT 'post',${publicOnly ? 'NULL::text' : 'p.id::text'},${publicOnly ? "'게시글'" : 'COALESCE(t.title,p.slug)'},'INLINE',(p."deletedAt" IS NOT NULL) FROM "PostAsset" pa JOIN "Post" p ON p.id=pa."postId" LEFT JOIN "PostTranslation" t ON t."postId"=p.id AND t.locale='ko' WHERE pa."assetId"=a.id ${postLink}
       UNION ALL SELECT 'portfolio',NULL::text,CASE WHEN a.id::text=($4::text[])[1] THEN '이력서 PDF' ELSE '포트폴리오 PDF' END,'PORTFOLIO',false WHERE a.id::text = ANY($4::text[])
     ) u),'[]'::jsonb) AS usages FROM "Asset" a
-    WHERE ${publicOnly ? "$1::text = ''" : 'position(lower($1) in lower(a."originalName")) > 0'}
+    WHERE ${publicOnly ? "$1::text = ''" : 'position(lower($1) in lower(a."originalName")) > 0'} ${visibleAsset}
     AND ($2 = 'all' OR ${assetInUseSql('a', '$4')} = ($2 = 'used'))
     ORDER BY CASE WHEN $3='size' THEN a."byteSize" END DESC, CASE WHEN $3='old' THEN a."createdAt" END ASC, a."createdAt" DESC,a.id`,
       [
@@ -53,7 +64,9 @@ export async function getAdminAssets(
       ],
     ),
     pool.query(
-      `SELECT count(*)::int AS total,COALESCE(sum(a."byteSize"),0)::float8 AS size,count(*) FILTER (WHERE NOT ${assetInUseSql('a', '$1')})::int AS unused,COALESCE(sum(a."byteSize") FILTER (WHERE NOT ${assetInUseSql('a', '$1')}),0)::float8 AS "unusedSize" FROM "Asset" a`,
+      publicOnly
+        ? `SELECT count(*)::int AS total,COALESCE(sum(a."byteSize"),0)::float8 AS size,0 AS unused,0::float8 AS "unusedSize" FROM "Asset" a WHERE ${assetPublicUseSql('a', '$1')}`
+        : `SELECT count(*)::int AS total,COALESCE(sum(a."byteSize"),0)::float8 AS size,count(*) FILTER (WHERE NOT ${assetInUseSql('a', '$1')})::int AS unused,COALESCE(sum(a."byteSize") FILTER (WHERE NOT ${assetInUseSql('a', '$1')}),0)::float8 AS "unusedSize" FROM "Asset" a`,
       [portfolioIds],
     ),
   ]);

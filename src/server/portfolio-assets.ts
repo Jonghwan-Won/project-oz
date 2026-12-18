@@ -35,3 +35,19 @@ export function portfolioAssetIds(): [string, string] {
 export function assetInUseSql(alias: string, idsParam: string) {
   return `(EXISTS (SELECT 1 FROM "ProjectAsset" WHERE "assetId"=${alias}.id) OR EXISTS (SELECT 1 FROM "PostAsset" WHERE "assetId"=${alias}.id) OR ${alias}.id::text = ANY(${idsParam}::text[]))`;
 }
+
+/** SQL 조건: 연결된 프로젝트가 공개(노출, 삭제 안 됨) 상태다. `alias`는 ProjectAsset 별칭이다. */
+export const publicProjectLinkSql = (alias: string) =>
+  `EXISTS (SELECT 1 FROM "Project" pp WHERE pp.id=${alias}."projectId" AND pp."isVisible"=true AND pp."deletedAt" IS NULL)`;
+/** SQL 조건: 연결된 게시글이 공개(노출, 삭제 안 됨) 상태다. `alias`는 PostAsset 별칭이다. */
+export const publicPostLinkSql = (alias: string) =>
+  `EXISTS (SELECT 1 FROM "Post" pp WHERE pp.id=${alias}."postId" AND pp."isVisible"=true AND pp."deletedAt" IS NULL)`;
+
+/**
+ * SQL 조건: `alias` Asset이 공개 콘텐츠에서 쓰인다.
+ * 공개(노출, 삭제 안 됨) 프로젝트나 게시글에 연결됐거나 포트폴리오 PDF로 지정된 경우다.
+ * 비공개 글에만 연결된 파일은 제외한다. 공개 글과 비공개 글이 함께 쓰는 파일은 공개 쪽 연결로 포함된다.
+ */
+export function assetPublicUseSql(alias: string, idsParam: string) {
+  return `(EXISTS (SELECT 1 FROM "ProjectAsset" xa WHERE xa."assetId"=${alias}.id AND ${publicProjectLinkSql('xa')}) OR EXISTS (SELECT 1 FROM "PostAsset" xa WHERE xa."assetId"=${alias}.id AND ${publicPostLinkSql('xa')}) OR ${alias}.id::text = ANY(${idsParam}::text[]))`;
+}

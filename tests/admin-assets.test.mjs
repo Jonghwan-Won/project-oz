@@ -58,7 +58,9 @@ function service(
       return require(id);
     },
     exports,
-    { env: { NODE_ENV: mode, STORAGE_ROOT: 'C:/storage' } },
+    {
+      env: { NODE_ENV: mode, STORAGE_ROOT: 'C:/storage', ...extra.processEnv },
+    },
   );
   return exports;
 }
@@ -220,5 +222,74 @@ test('asset deletion validates selection and reports per-file DB connection fail
       })).deleteAssetsRequest(request([id]))
     ).status,
     200,
+  );
+});
+
+test('public read-only asset list shows only files used by public content, with public usages only', async () => {
+  const calls = [];
+  const query = async (sql, params) => {
+    calls.push({ sql, params });
+    return sql.includes('count(*)')
+      ? { rows: [{ total: 3, size: 300, unused: 0, unusedSize: 0 }] }
+      : { rows: [] };
+  };
+  const api = service('production', query, {
+    processEnv: { DATABASE_URL: 'configured' },
+  });
+  // Signed-out view works without an admin session (production requireAdmin would throw).
+  const result = await api.getAdminAssets(
+    { keyword: 'secret', filter: 'unused', sort: 'size' },
+    true,
+  );
+  const list = calls.find((call) => call.sql.includes('jsonb_agg')).sql;
+  const totals = calls.find((call) => call.sql.includes('count(*)')).sql;
+  // 1) The asset itself must be used by visible, non-deleted content (or be a portfolio PDF).
+  assert.match(
+    list,
+    /WHERE \$1::text = '' AND \(EXISTS \(SELECT 1 FROM "ProjectAsset" xa WHERE xa\."assetId"=a\.id AND EXISTS \(SELECT 1 FROM "Project" pp WHERE pp\.id=xa\."projectId" AND pp\."isVisible"=true AND pp\."deletedAt" IS NULL\)\) OR EXISTS \(SELECT 1 FROM "PostAsset" xa WHERE xa\."assetId"=a\.id AND EXISTS \(SELECT 1 FROM "Post" pp WHERE pp\.id=xa\."postId" AND pp\."isVisible"=true AND pp\."deletedAt" IS NULL\)\) OR a\.id::text = ANY\(\$4::text\[\]\)\)/,
+  );
+  // 2) A file shared by a public and a private post lists only the public usage.
+  assert.match(
+    list,
+    /WHERE pa\."assetId"=a\.id AND EXISTS \(SELECT 1 FROM "Project" pp WHERE pp\.id=pa\."projectId" AND pp\."isVisible"=true/,
+  );
+  assert.match(
+    list,
+    /WHERE pa\."assetId"=a\.id AND EXISTS \(SELECT 1 FROM "Post" pp WHERE pp\.id=pa\."postId" AND pp\."isVisible"=true/,
+  );
+  // 3) No file names, content ids or titles, and the keyword is ignored.
+  assert.doesNotMatch(
+    list,
+    /a\."originalName" AS name|p\.id::text|COALESCE\(t\.title/,
+  );
+  assert.equal(
+    calls.find((call) => call.sql.includes('jsonb_agg')).params[0],
+    '',
+  );
+  // 4) Totals count public files only and never reveal unused files.
+  assert.match(totals, /FROM "Asset" a WHERE \(EXISTS/);
+  assert.match(totals, /0 AS unused,0::float8 AS "unusedSize"/);
+  assert.doesNotMatch(totals, /WHERE NOT/);
+  assert.equal(result.totals.total, 3);
+});
+test('admin asset list is unchanged: all files, file names and every usage', async () => {
+  const calls = [];
+  const query = async (sql, params) => {
+    calls.push({ sql, params });
+    return sql.includes('count(*)')
+      ? { rows: [{ total: 1, size: 1, unused: 0, unusedSize: 0 }] }
+      : { rows: [] };
+  };
+  await service('development', query).getAdminAssets({
+    keyword: '',
+    filter: 'all',
+    sort: 'new',
+  });
+  const list = calls.find((call) => call.sql.includes('jsonb_agg')).sql;
+  assert.match(list, /a\."originalName" AS name/);
+  assert.doesNotMatch(list, /"isVisible"=true/);
+  assert.match(
+    calls.find((call) => call.sql.includes('count(*)')).sql,
+    /FILTER \(WHERE NOT/,
   );
 });

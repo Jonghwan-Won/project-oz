@@ -24,7 +24,7 @@ import { headers } from 'next/headers';
 import { InquiryManager } from '../InquiryManager';
 import { getAdminInquiries } from '@/server/services/admin-inquiries';
 
-import { CommonButton, CommonButtonLink } from '@/components/ui/CommonButton';
+import { CommonButtonLink } from '@/components/ui/CommonButton';
 import s from '../admin.module.css';
 import { getAdminSession } from '@/server/auth';
 import { getDashboardSummary } from '@/server/services/dashboard';
@@ -146,23 +146,28 @@ export default async function Admin({
   }
   if (section) notFound();
   const { postsSummary, projectsSummary, unusedAssets, pendingInquiries } =
-    await getDashboardSummary();
+    await getDashboardSummary(readOnly);
   return (
     <section>
       {readOnly && (
         <p className={s.notice}>
           관리 화면을 읽기 전용으로 둘러보고 있습니다. 공개 콘텐츠만 표시하며
-          문의·공통코드는 관리자 전용입니다. 대시보드는 집계 정보만 표시합니다.
+          문의·공통코드는 관리자 전용입니다. 대시보드는 공개 항목의 집계만
+          표시합니다.
         </p>
       )}
       <div className={s.stats}>
         <div className={s.panel}>
           <span>프로젝트</span>
           <strong>{projectsSummary.total}개</strong>
-          <small>
-            노출 {projectsSummary.visible}개 · 미노출{' '}
-            {projectsSummary.total - projectsSummary.visible}개
-          </small>
+          {readOnly ? (
+            <small>공개 항목 기준</small>
+          ) : (
+            <small>
+              노출 {projectsSummary.visible}개 · 미노출{' '}
+              {projectsSummary.total - projectsSummary.visible}개
+            </small>
+          )}
           <CommonButtonLink href="/admin/projects">
             프로젝트 관리
           </CommonButtonLink>
@@ -170,39 +175,39 @@ export default async function Admin({
         <div className={s.panel}>
           <span>게시글</span>
           <strong>{postsSummary.total}개</strong>
-          <small>
-            노출 {postsSummary.visible}개 · 미노출{' '}
-            {postsSummary.total - postsSummary.visible}개
-          </small>
+          {readOnly ? (
+            <small>공개 항목 기준</small>
+          ) : (
+            <small>
+              노출 {postsSummary.visible}개 · 미노출{' '}
+              {postsSummary.total - postsSummary.visible}개
+            </small>
+          )}
           <CommonButtonLink href="/admin/board">게시판 관리</CommonButtonLink>
         </div>
-        {
+        {pendingInquiries !== null && (
           <div className={s.panel}>
             <span>처리 대기 문의</span>
             <strong>{pendingInquiries}건</strong>
             <small>상태가 대기인 문의·버그 제보</small>
-            {readOnly ? (
-              <CommonButton disabled title="관리자만 확인할 수 있습니다.">
-                대기 문의 확인
-              </CommonButton>
-            ) : (
-              <CommonButtonLink href="/admin/inquiries?status=0">
-                대기 문의 확인
-              </CommonButtonLink>
-            )}
+            <CommonButtonLink href="/admin/inquiries?status=0">
+              대기 문의 확인
+            </CommonButtonLink>
           </div>
-        }
-        <div className={s.panel}>
-          <span>미사용 첨부파일</span>
-          <strong>{unusedAssets.count}개</strong>
-          <small>
-            총 {formatAssetSize(unusedAssets.size)} · 저장된 콘텐츠에 연결되지
-            않은 파일
-          </small>
-          <CommonButtonLink href="/admin/assets?filter=unused">
-            미사용 파일 확인
-          </CommonButtonLink>
-        </div>
+        )}
+        {unusedAssets && (
+          <div className={s.panel}>
+            <span>미사용 첨부파일</span>
+            <strong>{unusedAssets.count}개</strong>
+            <small>
+              총 {formatAssetSize(unusedAssets.size)} · 저장된 콘텐츠에 연결되지
+              않은 파일
+            </small>
+            <CommonButtonLink href="/admin/assets?filter=unused">
+              미사용 파일 확인
+            </CommonButtonLink>
+          </div>
+        )}
       </div>
       <div className={s.panel}>
         <h3>관리 권한 안내</h3>

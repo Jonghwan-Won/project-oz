@@ -152,52 +152,51 @@ test('public management reads enforce visibility in lists, details, totals and f
   const require = createRequire(import.meta.url);
   for (const file of ['admin-projects', 'posts', 'admin-assets']) {
     const queries = [];
+    const modules = {
+      '@/server/admin-access': {
+        requireAdmin: async () => {
+          assert.fail('Public projection requested private access');
+        },
+      },
+      '@/server/auth': {},
+      '@/server/db': {
+        pool: {
+          query: async (sql, params) => {
+            queries.push({ sql, params });
+            return {
+              rows: [
+                {
+                  total: 0,
+                  visible: 0,
+                  count: '0',
+                  size: 0,
+                  unused: 0,
+                  unusedSize: 0,
+                },
+              ],
+            };
+          },
+        },
+      },
+      '@/server/portfolio-assets': loadPortfolioAssets(),
+      '@/lib/project-form': { blankCopy: () => ({}), uuid: () => true },
+      '@/lib/admin-assets': {
+        emptyAssetSearch: { keyword: '', filter: 'all', sort: 'new' },
+      },
+      react: { cache: (fn) => fn },
+    };
+    // Read queries live in post-read-core (B-2.2); load it with the same fakes.
+    modules['@/server/services/post-read-core'] = load(
+      '../src/server/services/post-read-core.ts',
+      modules,
+    );
     const api = load(
       `../src/server/services/${file}.ts`,
-      new Proxy(
-        {
-          '@/server/admin-access': {
-            requireAdmin: async () => {
-              assert.fail('Public projection requested private access');
-            },
-          },
-          '@/server/auth': {},
-          '@/server/db': {
-            pool: {
-              query: async (sql, params) => {
-                queries.push({ sql, params });
-                return {
-                  rows: [
-                    {
-                      total: 0,
-                      visible: 0,
-                      count: '0',
-                      size: 0,
-                      unused: 0,
-                      unusedSize: 0,
-                    },
-                  ],
-                };
-              },
-            },
-          },
-          '@/server/portfolio-assets': loadPortfolioAssets(),
-          '@/lib/project-form': { blankCopy: () => ({}), uuid: () => true },
-          '@/lib/admin-assets': {
-            emptyAssetSearch: { keyword: '', filter: 'all', sort: 'new' },
-          },
-          react: { cache: (fn) => fn },
-        },
-        {
-          has: () => true,
-          get: (target, id) =>
-            id in target
-              ? target[id]
-              : id.startsWith('node:')
-                ? require(id)
-                : {},
-        },
-      ),
+      new Proxy(modules, {
+        has: () => true,
+        get: (target, id) =>
+          id in target ? target[id] : id.startsWith('node:') ? require(id) : {},
+      }),
     );
     if (file === 'admin-projects') {
       await api.getAdminProjects(undefined, true);
@@ -222,7 +221,12 @@ test('public management reads enforce visibility in lists, details, totals and f
         queries[0].sql,
         /UNION ALL SELECT 'post',NULL::text,'게시글'/,
       );
-      assert.doesNotMatch(queries[0].sql, /p\."isVisible"=true|storageKey/);
+      // 2026-12-17 결정: 공개 목록은 공개 콘텐츠가 쓰는 파일과 공개 쪽 연결만 보여 준다.
+      assert.match(
+        queries[0].sql,
+        /pp\."isVisible"=true AND pp\."deletedAt" IS NULL/,
+      );
+      assert.doesNotMatch(queries[0].sql, /storageKey/);
       assert.match(queries[0].sql, /'비공개 파일명' AS name/);
       assert.doesNotMatch(queries[0].sql, /originalName/);
       const publicQuery = queries[0];

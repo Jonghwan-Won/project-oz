@@ -2,35 +2,21 @@ import { requireAdmin } from '@/server/admin-access';
 import 'server-only';
 import { cache } from 'react';
 import { pool } from '@/server/db';
-import { blankCopy, uuid } from '@/lib/project-form';
+import {
+  queryPost,
+  queryPostList,
+  type PostSearch,
+} from '@/server/services/post-read-core';
 import type { PostForm, PostListItem } from '@/lib/post-form';
 import type { ProjectCopy } from '@/lib/project-form';
 
 export async function getAdminPosts(
-  search = { keyword: '', category: '', status: '' },
+  search: PostSearch = { keyword: '', category: '', status: '' },
   publicOnly = false,
 ): Promise<PostListItem[]> {
   if (!publicOnly) await requireAdmin();
   if (publicOnly && !process.env.DATABASE_URL) return [];
-  const result = await pool.query<PostListItem>(
-    `SELECT p.id,p.version,p.slug,p.category,p."isVisible",
-    p."createdAt"::text AS "createdAt",p."updatedAt"::text AS "updatedAt",
-    (SELECT jsonb_object_agg(locale,jsonb_build_object('title',title,'summary',summary))
-      FROM "PostTranslation" WHERE "postId"=p.id) AS translations
-    FROM "Post" p WHERE p."deletedAt" IS NULL ${publicOnly ? 'AND p."isVisible"=true' : ''}
-    AND ($1 = '' OR position(lower($1) in lower(concat_ws(' ', p.slug, (SELECT string_agg(concat_ws(' ', title, summary), ' ') FROM "PostTranslation" WHERE "postId"=p.id)))) > 0)
-    AND ($2 = '' OR p.category=$2)
-    AND ($3 = '' OR p."isVisible"=($3 = '공개'))
-    ORDER BY p."createdAt" DESC,p.id`,
-    [search.keyword.trim(), search.category, search.status],
-  );
-  return result.rows.map((p) => ({
-    ...p,
-    translations: {
-      ko: p.translations?.ko ?? { title: '', summary: '' },
-      en: p.translations?.en ?? { title: '', summary: '' },
-    },
-  }));
+  return queryPostList(search, publicOnly);
 }
 
 export async function getAdminPost(
@@ -39,24 +25,7 @@ export async function getAdminPost(
 ): Promise<PostForm | null> {
   if (!publicOnly) await requireAdmin();
   if (publicOnly && !process.env.DATABASE_URL) return null;
-  if (!uuid(id)) return null;
-  const result = await pool.query<PostForm>(
-    `SELECT p.id,p.version,p.slug,p.category,p."isVisible",
-    p."createdAt"::text AS "createdAt",p."updatedAt"::text AS "updatedAt",
-    (SELECT jsonb_object_agg(locale,jsonb_build_object('title',title,'summary',summary,'body',body)) FROM "PostTranslation" WHERE "postId"=p.id) AS translations
-    FROM "Post" p WHERE p.id=$1 AND p."deletedAt" IS NULL ${publicOnly ? 'AND p."isVisible"=true' : ''}`,
-    [id],
-  );
-  const post = result.rows[0];
-  return post
-    ? {
-        ...post,
-        translations: {
-          ko: post.translations?.ko ?? blankCopy(),
-          en: post.translations?.en ?? blankCopy(),
-        },
-      }
-    : null;
+  return queryPost(id, publicOnly);
 }
 
 export async function getAdminPostCount(publicOnly = false): Promise<number> {

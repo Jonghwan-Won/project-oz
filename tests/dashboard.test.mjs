@@ -66,3 +66,42 @@ test('dashboard without DB configuration shows zero counts', async () => {
   assert.deepEqual(summary.unusedAssets, { count: 0, size: 0 });
   assert.equal(calls.length, 0);
 });
+test('public dashboard counts visible content only and never queries hidden counts or unused files', async () => {
+  const { api, calls } = service(true);
+  const summary = await api.getDashboardSummary(true);
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls.every(({ sql }) => !/FROM "(Asset|Inquiry)"/.test(sql)),
+    'no asset or inquiry query in public mode',
+  );
+  assert.equal(summary.pendingInquiries, null);
+  for (const { sql } of calls.filter(({ sql }) =>
+    /"(Post|Project)"/.test(sql),
+  )) {
+    assert.match(sql, /"deletedAt" IS NULL AND "isVisible"=true/);
+    assert.doesNotMatch(sql, /FILTER|AS total/);
+  }
+  assert.equal(summary.unusedAssets, null);
+  assert.equal(summary.postsSummary.total, summary.postsSummary.visible);
+  assert.equal(summary.projectsSummary.total, summary.projectsSummary.visible);
+});
+test('signed-out dashboard without DB hides the unused-file panel', async () => {
+  const { api } = service(false);
+  const summary = await api.getDashboardSummary(true);
+  assert.equal(summary.unusedAssets, null);
+  assert.equal(summary.pendingInquiries, null);
+});
+test('admin dashboard page passes read-only mode and hides hidden counts when signed out', () => {
+  const page = readFileSync('src/app/admin/[[...path]]/page.tsx', 'utf8');
+  assert.match(page, /getDashboardSummary\(readOnly\)/);
+  // The hidden-count text is rendered only in the admin (non read-only) branch.
+  for (const kind of ['projectsSummary', 'postsSummary'])
+    assert.match(
+      page,
+      new RegExp(
+        `readOnly \\? \\(\\s*<small>공개 항목 기준</small>\\s*\\) : \\(\\s*<small>\\s*노출 \\{${kind}\\.visible\\}`,
+      ),
+    );
+  assert.match(page, /\{unusedAssets && \(/);
+  assert.match(page, /\{pendingInquiries !== null && \(/);
+});
